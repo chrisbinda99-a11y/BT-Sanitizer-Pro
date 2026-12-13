@@ -24,6 +24,9 @@ jobs:
       - name: Run lint, tests, and build portable Windows EXE
         shell: pwsh
         run: |
+          if (Test-Path "dist_exe") {
+            Remove-Item -Path "dist_exe" -Recurse -Force
+          }
           npm run lint
           npm test
           npm run build:exe

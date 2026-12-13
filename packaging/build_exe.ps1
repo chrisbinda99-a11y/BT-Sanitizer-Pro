@@ -5,10 +5,47 @@
 #>
 $ErrorActionPreference = "Stop"
 
+$env:Path = "C:\Program Files\nodejs;$env:Path"
+
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location -Path "$ProjectRoot"
+$DistExeDir = Join-Path "$ProjectRoot" "dist_exe"
 
 Write-Host "=== Windows-EXE-Build gestartet in: $ProjectRoot ===" -ForegroundColor Cyan
+
+# Laufende App-Prozesse aus dist_exe bzw. mit App-Namen sauber beenden
+Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ProcessName -like "BT-Sanitizer*" -or
+    ($_.Path -and $_.Path -like "$DistExeDir*")
+} | ForEach-Object {
+    Write-Host "Beende blockierenden Prozess: $($_.ProcessName) (PID $($_.Id))..." -ForegroundColor DarkYellow
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+}
+
+# Altes dist_exe Verzeichnis mit Retry-Schleife entfernen (Schutz gegen EBUSY)
+if (Test-Path "$DistExeDir") {
+    Write-Host "[0/4] Bereinige vorheriges dist_exe-Verzeichnis..." -ForegroundColor Yellow
+    $Cleaned = $false
+    for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
+        try {
+            Remove-Item -Path "$DistExeDir" -Recurse -Force -ErrorAction Stop
+            $Cleaned = $true
+            break
+        } catch {
+            if ($Attempt -lt 3) {
+                Write-Host "  Versuch $Attempt/3 fehlgeschlagen (Datei noch gesperrt). Warte 2 Sekunden..." -ForegroundColor DarkYellow
+                Start-Sleep -Seconds 2
+            }
+        }
+    }
+    if (-not $Cleaned -or (Test-Path "$DistExeDir")) {
+        Write-Host ""
+        Write-Host "[FEHLER] Der Ordner 'dist_exe' konnte nicht geloescht werden (resource busy / EBUSY)." -ForegroundColor Red
+        Write-Host "Moegliche Ursachen: Ein geoeffnetes Windows-Explorer-Fenster in 'dist_exe', OneDrive-Synchronisierung oder Windows Defender." -ForegroundColor Yellow
+        Write-Host "Loesung: Bitte alle Explorer-Fenster in 'dist_exe' schliessen oder den Projektordner aus OneDrive/Desktop z. B. nach C:\build verschieben." -ForegroundColor Yellow
+        throw "dist_exe ist weiterhin gesperrt (EBUSY)."
+    }
+}
 
 Write-Host "[1/4] Installiere Abhaengigkeiten (npm install --legacy-peer-deps)..." -ForegroundColor Yellow
 & npm install --legacy-peer-deps
@@ -22,7 +59,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "npm run build:exe ist fehlgeschlagen (Exit-Code $LASTEXITCODE)."
 }
 
-$DistExeDir = Join-Path "$ProjectRoot" "dist_exe"
 if (-not (Test-Path "$DistExeDir")) {
     throw "Ausgabeordner dist_exe wurde nicht gefunden: $DistExeDir"
 }

@@ -61,23 +61,42 @@ test('package.json electron-builder config and required bundled files are valid'
   }
 });
 
-test('1_KLICK_EXE_BAUEN.bat, packaging/build_exe.ps1, .gitignore, and GitHub workflow are properly configured', () => {
+test('1_KLICK_EXE_BAUEN.bat, packaging/build_exe.ps1, vite.config.ts, .gitignore, and GitHub workflows are properly configured', () => {
   const bat = readRootFile('1_KLICK_EXE_BAUEN.bat');
+  assert.ok(bat.includes('set "PATH=C:\\Program Files\\nodejs;%PATH%"'));
+  assert.ok(bat.includes('where node'));
   assert.ok(bat.includes('where npm'));
   assert.ok(bat.includes('https://nodejs.org/'));
   assert.ok(bat.includes('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0packaging\\build_exe.ps1"'));
 
   const ps1 = readRootFile('packaging/build_exe.ps1');
+  assert.ok(ps1.includes('$env:Path = "C:\\Program Files\\nodejs;$env:Path"'));
+  assert.ok(ps1.includes('for ($Attempt = 1; $Attempt -le 3; $Attempt++)'));
+  assert.ok(ps1.includes('Start-Sleep -Seconds 2'));
+  assert.ok(ps1.includes('OneDrive'));
+  assert.ok(ps1.includes('C:\\build'));
   assert.ok(ps1.includes('npm install --legacy-peer-deps'));
   assert.ok(ps1.includes('npm run build:exe'));
   assert.ok(ps1.includes('SHA256SUMS.txt'));
   assert.ok(ps1.includes('explorer.exe'));
 
+  const viteCfg = readRootFile('vite.config.ts');
+  assert.ok(viteCfg.includes("base: './'"));
+  assert.equal(viteCfg.includes('__dirname'), false);
+  assert.ok(viteCfg.includes('import.meta.dirname'));
+
+  const ciYml = readRootFile('.github/workflows/ci-and-pages.yml');
+  assert.ok(ciYml.includes("node-version: '22'"));
+  assert.equal(ciYml.includes("cache: 'npm'"), false);
+  assert.ok(ciYml.includes('npm install --legacy-peer-deps'));
+
   const yml = readRootFile('.github/workflows/build-windows-exe.yml');
   assert.ok(yml.includes('runs-on: windows-latest'));
   assert.ok(yml.includes('workflow_dispatch:'));
+  assert.ok(yml.includes("'v*'"));
   assert.ok(yml.includes("node-version: '22'"));
   assert.equal(yml.includes("cache: 'npm'"), false);
+  assert.ok(yml.includes('Remove-Item -Path "dist_exe" -Recurse -Force'));
   assert.ok(yml.includes('npm install --legacy-peer-deps'));
   assert.ok(yml.includes('npm run build:exe'));
   assert.ok(yml.includes('Get-FileHash'));

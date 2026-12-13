@@ -8,9 +8,24 @@ echo   1-Klick Windows-EXE-Generator
 echo ====================================================================
 echo.
 
+set "PATH=C:\Program Files\nodejs;%PATH%"
+
+where node >nul 2>&1
+if errorlevel 1 (
+    echo [FEHLER] Node.js wurde auf diesem System nicht gefunden.
+    echo.
+    echo Bitte installieren Sie Node.js ^(LTS^) von:
+    echo   https://nodejs.org/
+    echo.
+    echo Starten Sie dieses Skript danach einfach erneut.
+    echo.
+    pause
+    exit /b 1
+)
+
 where npm >nul 2>&1
 if errorlevel 1 (
-    echo [FEHLER] Node.js / npm wurde auf diesem System nicht gefunden.
+    echo [FEHLER] npm wurde auf diesem System nicht gefunden.
     echo.
     echo Bitte installieren Sie Node.js ^(LTS^) von:
     echo   https://nodejs.org/
