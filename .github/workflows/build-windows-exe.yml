@@ -1,0 +1,58 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Run lint, tests, and build portable Windows EXE
+        shell: pwsh
+        run: |
+          npm run lint
+          npm test
+          npm run build:exe
+
+      - name: Generate SHA256SUMS.txt and copy license docs
+        shell: pwsh
+        run: |
+          $exeFiles = Get-ChildItem -Path "dist_exe" -Filter "*.exe" -File
+          if ($exeFiles.Count -eq 0) { throw "No .exe generated in dist_exe" }
+          $lines = foreach ($f in $exeFiles) {
+            $h = Get-FileHash -Path "$($f.FullName)" -Algorithm SHA256
+            "$($h.Hash.ToLowerInvariant())  $($f.Name)"
+          }
+          Set-Content -Path "dist_exe/SHA256SUMS.txt" -Value $lines -Encoding UTF8
+          foreach ($doc in @("LICENSE", "THIRD_PARTY_LICENSES.md", "PRIVACY.md", "README.md")) {
+            if (Test-Path "$doc") {
+              Copy-Item -Path "$doc" -Destination "dist_exe/$doc" -Force
+            }
+          }
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable-exe
+          path: |
+            dist_exe/*.exe
+            dist_exe/SHA256SUMS.txt
+            dist_exe/LICENSE
+            dist_exe/THIRD_PARTY_LICENSES.md
+            dist_exe/PRIVACY.md
+            dist_exe/README.md
+          if-no-files-found: error

@@ -1,0 +1,8 @@
+{
+  "name": "BT-Sanitizer Pro",
+  "description": "Wissenschaftliches Windows-Bluetooth-Diagnose-, Reparatur- und Tiefenbereinigungstool mit Forensik-Workbench und vollständigem Python/PySide6-Quellcode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
