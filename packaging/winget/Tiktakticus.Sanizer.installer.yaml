@@ -1,0 +1,21 @@
+# Created for WinGet Community Repository (Schema v1.6.0)
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Tiktakticus
+# Hinweis: InstallerSha256 vor dem PR an microsoft/winget-pkgs mit dem Wert aus dist_exe/SHA256SUMS.txt ersetzen.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: Tiktakticus.Sanizer
+PackageVersion: 1.0.0
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: inno
+Scope: machine
+UpgradeBehavior: install
+ElevationRequirement: elevationRequired
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro/releases/download/v1.0.0/BT-Sanitizer-Pro-v1.0.0-Setup-x64.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.6.0

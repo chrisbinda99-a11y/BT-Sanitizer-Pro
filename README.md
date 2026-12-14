@@ -1,4 +1,4 @@
-# BT-Sanitizer Pro
+# BT-Sanitizer Pro (`sanizer`)
 
 © 2026 Tiktakticus · MIT-Lizenz
 
@@ -7,35 +7,41 @@
 - **Support & Feedback**: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro/issues
 - **Sicherheitshinweise**: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro/security/advisories
 
-Wissenschaftliches Windows-Bluetooth-Diagnose-, Reparatur- und Tiefenbereinigungstool mit deterministischer Reparatur-Engine, NIST SP 800-121 Rev. 2 / Anti-KNOB Security-Hardening, Live-Vorher-Nachher-Verifikation sowie vollständigem Python/PySide6-Export.
+Wissenschaftliches Windows-Bluetooth-Diagnose-, Reparatur- und Tiefenbereinigungstool mit idempotenter **Evaluate → Decide → Act** Auto-Engine, NIST SP 800-121 Rev. 2 / Anti-KNOB Security-Hardening, System-Tray-Hintergrundschutz (`\SanizerAutoGuard`), integrierter Anleitung & Hilfe sowie vollständigem Python/PySide6-Export.
 
-## Betriebsmodi
+## Architektur & Kernfunktionen
 
-1. **Windows Desktop-App (.exe via Electron)**:
-   Führt lokale Windows-Scans und alle Reparaturmodule direkt über eine gehärtete `contextBridge`/`ipcMain`-Schnittstelle (`execFile` ohne Shell) mit UAC-Prüfung, Pflicht-Backups in `./backups/YYYY-MM-DD_HH-MM-SS/` und Live-Konsolenausgabe aus.
-2. **Browser-Analyse- & Skript-Modus (Web / GitHub Pages)**:
-   Da Webbrowser aus Sicherheitsgründen keinen Direktzugriff auf die Windows-Registry oder `pnputil` besitzen, erzeugt der Web-Modus ein geprüftes, direkt ausführbares PowerShell-Skript **`BT-Sanitizer-Repair.ps1`** (inklusive `-DryRun`, automatischem `.reg`-Backup und `-RollbackSecurity`).
+1. **Sprachunabhängiger UTF-8-Scanner (Windows 10 / 11)**:
+   - Zwingende UTF-8-Codierung für PowerShell 5.1 (`[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`), strukturierte JSON-Serialisierung und explizite Fehlerdiagnose (keine stillen `0`-Ergebnisse).
+   - Sprachunabhängige Treiberpaket-Abfrage via CIM `Win32_PnPSignedDriver` statt lokalisierter `pnputil`-Textauswertung.
+   - Echte Pairing-Whitelist direkt aus `HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices` zum Schutz offline geschalteter gekoppelter Geräte.
+2. **Idempotente Auto-Engine (`Evaluate → Decide → Act`)**:
+   - Klassifiziert jeden Befund transparent in **`SAFE_AUTO`** (automatisch & sicher behebbar), **`WARN_MANUAL`** (manuelle Prüfung, z. B. alte ungenutzte OEM-Treiberpakete oder Problemcodes) und **`KEEP`** (gesund / geschützt).
+   - **Single Source of Truth**: Liest vor jedem Schreibvorgang die aktuellen Registry-Policies aus und schreibt ausschließlich abweichende Werte. Bei 0 anstehenden `SAFE_AUTO`-Änderungen erfolgen 0 Schreibvorgänge und 0 redundante Backups (`System optimal`).
+   - **Event-ID 48 Kompatibilitäts-Wächter**: Erkennt `BTHUSB Event-ID 48` (Gerät abgelehnt) und pausiert automatische Policy-Härtungen automatisch zum Schutz älterer Peripherie.
+   - **24-Stunden-Wiederherstellungspunkt-Drosselung**: Behandelt das Windows-Limit von `Checkpoint-Computer` sauber als `[INFO]`-Hinweis statt Fehler.
+3. **System-Tray, Single-Instance & Elevierter Autostart (`\SanizerAutoGuard`)**:
+   - Startparameter: `--tray --auto-optimize`, `--help`, `--uninstall-cleanup` (optional `--remove-backups`).
+   - Windows-Aufgabenplanung (`\SanizerAutoGuard`) mit `LogonTrigger` (`PT15S` Verzögerung), `InteractiveToken`, `HighestAvailable`, Akku-Freigabe und `IgnoreNew`.
+   - Dynamisches Tray-Icon (Grün = Optimal, Gelb = Warnungen, Rot = Fehler), Fenster-Schließen minimiert in den Tray, Windows-Benachrichtigungen nur bei echten Änderungen oder Warnungen.
+4. **Saubere Laufzeitpfade & Datenschutz**:
+   - Alle Laufzeitdaten liegen strikt unter `%LOCALAPPDATA%\Sanizer\` (`backups\`, `logs\`, `config.json`) — niemals im Programm- oder Projektordner.
+   - 100 % lokal, 0 % Telemetrie, 0 % Cloud-Übertragung.
 
-## Die 7 Reparatur- & Sicherheitsmodule
+## Release, Installer & WinGet
 
-1. **Multi-Chain Ghost- & Phantom-Device-Bereinigung** (`pnputil /remove-device`, strikter Schutz aktiver BT-HID-Eingabegeräte).
-2. **COM-Port- & ComDB-Bitmasken-Heilung** (`COM Name Arbiter` mit Schutz für `COM1`/`COM2` und aktive `SERIALCOMM`-Ports).
-3. **Bluetooth-Audio- & Pairing-Loop-Reparatur** (`MMDevices`, optionale `SCOEnabled=0`-Option gegen HFP-Konflikte, geordneter Neustart von `BTAGService`, `bthserv`, `DeviceAssociationService`, `Audiosrv`).
-4. **Automatisierte Problemcode-Heilung** für Windows-Codes `10`, `22`, `28`, `31`, `43` und `45`.
-5. **DriverStore-Hygiene** (`pnputil /delete-driver oemXX.inf` strikt **ohne** `/force`).
-6. **Wissenschaftliches Security-Hardening** (NIST SP 800-121 Rev. 2, Anti-KNOB `CVE-2019-9506` mit wählbarer 16-Byte/128-Bit- oder 7-Byte/56-Bit-Schlüssellänge, `BTHUSB Event-ID 49`-Diagnose, BlueToolkit/BTVS-Verifikationshinweise & 1-Klick-Rollback).
-7. **Pflicht-Backup & Live-Verifikation** (`.reg`-Exporte, JSON-Snapshot, `Checkpoint-Computer`-Fallback, Vorher-Nachher-Diff und Markdown/JSON/CSV-Audit-Bericht).
+### Sauberer Release-Build & Zero-PII-Audit (Lokal unter Windows)
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1
+```
+Alternativ erzeugt ein Doppelklick auf **`1_KLICK_EXE_BAUEN.bat`** direkt die portable Windows-`.exe` in `dist_exe\`.
 
-## Portable Windows-.exe erstellen
-
-### Lokal (Windows 10 / 11)
-1. Node.js (LTS, v22 empfohlen) installieren, falls noch nicht vorhanden.
-2. Im Projektordner **`1_KLICK_EXE_BAUEN.bat`** per Doppelklick starten.
-3. Die fertige portable Anwendung sowie `SHA256SUMS.txt` und alle Compliance-Dokumente liegen anschließend im Ordner `dist_exe\`.
-
-### Über GitHub Actions (Cloud-Build)
-1. Auf GitHub zu **Actions → Build Windows EXE → Run workflow** navigieren (oder ein Tag `v1.0.0` pushen).
-2. Nach Abschluss das Artefakt **`windows-portable-exe`** herunterladen.
+### Verpackung & Plattform-Artefakte
+- `packaging/sanizer.ico`: Mehrstufiges Windows-App-Icon (`16×16`, `32×32`, `48×48`, `256×256`).
+- `packaging/uac_manifest.xml`: UAC `requireAdministrator` + `PerMonitorV2` DPI-Awareness.
+- `packaging/version_info.txt`: Windows-Datei- & Versionsmetadaten (`1.0.0.0`, MIT, Tiktakticus).
+- `packaging/installer.iss`: Inno Setup 6 Installer (`{autopf}\Sanizer`, Startmenü-Einträge, automatischer `--uninstall-cleanup`-Hook bei Deinstallation).
+- `packaging/winget/`: WinGet-Manifeste (`Tiktakticus.Sanizer`).
 
 ## Entwicklung & Tests
 

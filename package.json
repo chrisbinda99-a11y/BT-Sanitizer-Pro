@@ -61,9 +61,11 @@
       "README.md"
     ],
     "win": {
+      "icon": "packaging/sanizer.ico",
       "target": [
         "portable"
       ],
+      "requestedExecutionLevel": "requireAdministrator",
       "artifactName": "${productName}-v${version}-Windows-Portable.exe"
     }
   }

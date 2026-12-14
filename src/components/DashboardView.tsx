@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Tiktakticus
 // https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
 
-import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -14,8 +13,9 @@ import {
   ShieldCheck,
   Terminal,
   Usb,
+  Zap,
 } from 'lucide-react';
-import { evaluateBluetoothSecurity } from '../engine/bluetoothLogic';
+import { assessSystemState, evaluateBluetoothSecurity } from '../engine/bluetoothLogic';
 import { HealthReport, SystemState } from '../engine/types';
 import { HealthGauge } from './HealthGauge';
 
@@ -29,11 +29,11 @@ interface DashboardViewProps {
   onToggleDryRun: (next: boolean) => void;
   onToggleHandsFreeConflict: (next: boolean) => void;
   onRunDeepScan: () => void;
-  onRunRecommendedCleanup: () => void;
+  onRunAutoFixAll: () => void;
   onRunPreset: (preset: 'pairing_loop' | 'audio_fix' | 'com_ports') => void;
   onDownloadRepairScript: () => void;
   onExportAuditReport: (format: 'markdown' | 'json' | 'csv') => void;
-  onNavigate: (tab: 'devices' | 'com_wizard' | 'stack' | 'security' | 'forensics') => void;
+  onNavigate: (tab: 'devices' | 'com_wizard' | 'stack' | 'security' | 'forensics' | 'guide') => void;
 }
 
 export function DashboardView({
@@ -46,14 +46,12 @@ export function DashboardView({
   onToggleDryRun,
   onToggleHandsFreeConflict,
   onRunDeepScan,
-  onRunRecommendedCleanup,
+  onRunAutoFixAll,
   onRunPreset,
   onDownloadRepairScript,
   onExportAuditReport,
   onNavigate,
 }: DashboardViewProps) {
-  const [confirmCleanupOpen, setConfirmCleanupOpen] = useState(false);
-
   const activeCount = state.devices.filter(
     (d) => d.status === 'active' || d.status === 'protected_hid'
   ).length;
@@ -69,6 +67,9 @@ export function DashboardView({
   const pairingLoopCount = state.devices.filter((d) => d.hasPairingLoopArtifact).length;
 
   const secAudit = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs);
+  const assessment = assessSystemState(state, {
+    keySize: state.securityPolicy.minimumEncryptionKeySize === 7 ? 7 : 16,
+  });
 
   const kpis = [
     {
@@ -113,16 +114,27 @@ export function DashboardView({
     },
   ];
 
-  const handlePrimaryRepairClick = () => {
-    if (dryRun) {
-      onRunRecommendedCleanup();
-      return;
-    }
-    setConfirmCleanupOpen(true);
-  };
-
   return (
     <div className="space-y-6">
+      {/* Explicit Scan-Error Banner (Paket 1: never silently swallow scanner errors) */}
+      {state.scanError && (
+        <div
+          role="alert"
+          data-testid="scan-error-alert"
+          className="bg-[#231519] border border-[#5A2935] rounded-lg p-4 flex items-start gap-3 text-xs"
+        >
+          <AlertTriangle className="w-5 h-5 text-[#F87171] shrink-0 mt-0.5" aria-hidden="true" />
+          <div>
+            <p className="font-semibold text-[#FCA5A5]">
+              Windows-Scanner meldete einen expliziten Auslesefehler
+            </p>
+            <p className="font-mono text-[11px] text-[#E5B4BE] mt-1 break-all">
+              {state.scanError}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Edge-Case / System Safeguard Warnings */}
       {(!state.hasBluetoothAdapter || (!state.isElevatedAdmin && !dryRun)) && (
         <div
@@ -140,14 +152,14 @@ export function DashboardView({
               <p className="text-xs text-[#D1A3AE] mt-1">
                 {!state.hasBluetoothAdapter
                   ? 'SetupAPI meldet keinen aktiven Bluetooth-Adapter. Prüfen Sie BIOS/UEFI, Hardware-Schalter oder führen Sie im Gerätefehler-Assistent einen Hardware-Rescan aus.'
-                  : 'Schreibende Bereinigungen erfordern Administratorrechte. Aktivieren Sie den Dry-Run-Modus zur gefahrlosen Simulation oder starten Sie als Administrator.'}
+                  : 'Für direkte Schreibzugriffe auf Registry, PnP und Dienste bitte die Windows-.exe mit UAC-Administratorrechten starten.'}
               </p>
             </div>
           </div>
         </div>
       )}
 
-      {/* Top Grid: Health Index + Primary Action Panel */}
+      {/* Top Grid: Health Index + 1-Click Auto-Fix Control Panel */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
         <div className="xl:col-span-8">
           <HealthGauge report={health} isScanning={isScanning} />
@@ -155,50 +167,26 @@ export function DashboardView({
 
         <div className="xl:col-span-4 bg-[#111723] border border-[#1E283B] rounded-lg p-5 flex flex-col justify-between gap-4">
           <div>
-            <h2 className="text-sm font-semibold text-[#E6ECF5]">
-              Steuerung &amp; Sicherheits-Layer
-            </h2>
-            <p className="text-xs text-[#8B9BB6] mt-1 leading-relaxed">
-              Vor jeder Schreibaktion werden automatisch Registry-Exporte (.reg), ein JSON-Snapshot und ein Systemwiederherstellungspunkt erstellt.
-            </p>
-
-            {/* Dry-Run Toggle */}
-            <div className="mt-4 pt-3.5 border-t border-[#1C2537] flex items-center justify-between gap-3">
-              <div>
-                <label
-                  htmlFor="dashboard-dry-run-toggle"
-                  className="text-xs font-medium text-[#E6ECF5] block"
-                >
-                  Dry-Run-Modus (Simulation)
-                </label>
-                <span className="text-[11px] text-[#7C8CA8]">
-                  {dryRun
-                    ? 'Aktiv — keine Änderungen am System'
-                    : isElectronWindows
-                      ? 'Aus — Echte Windows-Reparatur mit Auto-Backup'
-                      : 'Aus — Live-Workbench mit Auto-Backup'}
-                </span>
-              </div>
-              <button
-                id="dashboard-dry-run-toggle"
-                type="button"
-                role="switch"
-                aria-checked={dryRun}
-                onClick={() => onToggleDryRun(!dryRun)}
-                className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border transition-colors ${
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-[#E6ECF5]">
+                1-Klick Live-Auto-Fix
+              </h2>
+              <span
+                className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
                   dryRun
-                    ? 'bg-[#2B7FFF] border-[#3B8BFF]'
-                    : 'bg-[#1D2638] border-[#2E3C56]'
+                    ? 'bg-[#271F10] text-[#FBBF24] border-[#4A3818]'
+                    : 'bg-[#10261D] text-[#4ADE80] border-[#1E4735]'
                 }`}
               >
-                <span className="sr-only">Dry-Run-Modus umschalten</span>
-                <span
-                  className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white transform transition-transform mt-[3px] ${
-                    dryRun ? 'translate-x-5' : 'translate-x-1'
-                  }`}
-                />
-              </button>
+                {dryRun ? 'DRY-RUN' : 'LIVE-MODUS'}
+              </span>
             </div>
+
+            <p className="text-xs text-[#8B9BB6] mt-1.5 leading-relaxed">
+              {isElectronWindows
+                ? 'Behebt vollautomatisch alle erkannten Windows-Bluetooth-Fehler in einer Kette (Pflicht-Backup → Ghosts → COM-Ports → Audio/HFP → Problemcodes → Treiber → Anti-KNOB-Härtung → Re-Scan).'
+                : 'Führt die vollständige 7-Module-Reparaturkette inkl. Pflicht-Backup, HID-Schutz und NIST-Hardening aus (lokaler Windows-Eingriff via .exe oder BT-Sanitizer-AutoFix.ps1).'}
+            </p>
 
             <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#8B9BB6]">
               <span>UAC: {state.isElevatedAdmin ? 'Administrator' : 'Standardbenutzer'}</span>
@@ -207,20 +195,33 @@ export function DashboardView({
               <span aria-hidden="true">·</span>
               <span>Security: {secAudit.score}/100</span>
             </div>
+
+            {/* Unobtrusive Expert Dry-Run Checkbox (Default OFF = Live Mode) */}
+            <label className="mt-3.5 pt-3 border-t border-[#1C2537] flex items-center gap-2 text-[11px] text-[#7C8CA8] hover:text-[#CBD5E7] cursor-pointer select-none">
+              <input
+                id="dashboard-dry-run-toggle"
+                type="checkbox"
+                checked={dryRun}
+                onChange={(e) => onToggleDryRun(e.target.checked)}
+                className="w-3.5 h-3.5 accent-[#2B7FFF] rounded"
+              />
+              <span>Experten-Option: Nur Testlauf (Dry-Run)</span>
+            </label>
           </div>
 
           <div className="space-y-2">
             <button
               type="button"
-              onClick={handlePrimaryRepairClick}
+              data-testid="auto-fix-all-button"
+              onClick={onRunAutoFixAll}
               disabled={!state.hasBluetoothAdapter || isScanning}
-              className="w-full py-2.5 px-4 bg-[#2B7FFF] hover:bg-[#3A8BFF] disabled:opacity-45 text-white text-xs font-semibold rounded-md transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+              className="w-full py-2.5 px-3.5 bg-[#2B7FFF] hover:bg-[#3A8BFF] disabled:opacity-45 text-white text-xs font-bold tracking-wide rounded-md transition-colors flex items-center justify-center gap-2"
             >
-              <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>
+              <Zap className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="text-center">
                 {dryRun
-                  ? 'Empfohlene Tiefenbereinigung simulieren'
-                  : 'Alle empfohlenen Fehler jetzt reparieren'}
+                  ? 'AUTO-FIX-KETTE SIMULIEREN (DRY-RUN)'
+                  : 'ALLE FEHLER JETZT AUTOMATISCH REPARIEREN'}
               </span>
             </button>
 
@@ -235,7 +236,7 @@ export function DashboardView({
                   className={`w-3.5 h-3.5 shrink-0 ${isScanning ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                <span>{isScanning ? 'Scan läuft...' : 'Tiefenanalyse'}</span>
+                <span>{isScanning ? 'Scan läuft...' : 'Live-Scan'}</span>
               </button>
 
               <button
@@ -244,12 +245,89 @@ export function DashboardView({
                 className="py-2 px-3 bg-[#161E2E] hover:bg-[#1E2940] border border-[#26334B] text-[#93C5FD] text-xs font-medium rounded-md transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
               >
                 <FileCode2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Repair-Skript (.ps1)</span>
+                <span>AutoFix.ps1</span>
               </button>
             </div>
           </div>
         </div>
       </div>
+
+      {/* Paket 3: Scientific Evaluate -> Decide -> Act Classification Strip */}
+      <section
+        aria-label="Auto-Engine Klassifizierung"
+        data-testid="assessment-summary-strip"
+        className="bg-[#111723] border border-[#1E283B] rounded-lg p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-semibold text-[#E6ECF5]">
+              Auto-Engine (Evaluate → Decide → Act)
+            </span>
+            <span className="text-[#7C8CA8]">·</span>
+            <span className="font-mono text-[11px] text-[#9AA8BF]">
+              {assessment.safeAutoCount === 0
+                ? 'System optimal (0 SAFE_AUTO ausstehend — idempotent)'
+                : `${assessment.safeAutoCount} SAFE_AUTO · ${assessment.warnManualCount} WARN_MANUAL · ${assessment.keepCount} KEEP`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('guide')}
+            className="text-[11px] text-[#60A5FA] hover:text-[#93C5FD]"
+          >
+            Klassifizierungs-Regeln in Anleitung &amp; Hilfe →
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <div className="bg-[#0E1E17] border border-[#1E4735] rounded-md p-3 flex items-center justify-between">
+            <div>
+              <div className="font-mono text-[11px] font-bold text-[#4ADE80]">SAFE_AUTO</div>
+              <div className="text-[11px] text-[#9FD6BA] mt-0.5">
+                Sicher &amp; automatisch behebbar
+              </div>
+            </div>
+            <div
+              data-testid="assessment-safe-auto-count"
+              className="font-mono text-xl font-bold text-[#4ADE80] tabular-nums"
+            >
+              {assessment.safeAutoCount}
+            </div>
+          </div>
+
+          <div className="bg-[#231B0E] border border-[#4D3A18] rounded-md p-3 flex items-center justify-between">
+            <div>
+              <div className="font-mono text-[11px] font-bold text-[#FBBF24]">WARN_MANUAL</div>
+              <div className="text-[11px] text-[#E8D5B5] mt-0.5">
+                {assessment.hasEvent48
+                  ? 'EventID 48 aktiv / Treiber prüfen'
+                  : 'Veraltete OEM-Treiber (ohne /force)'}
+              </div>
+            </div>
+            <div
+              data-testid="assessment-warn-manual-count"
+              className="font-mono text-xl font-bold text-[#FBBF24] tabular-nums"
+            >
+              {assessment.warnManualCount}
+            </div>
+          </div>
+
+          <div className="bg-[#101827] border border-[#24344F] rounded-md p-3 flex items-center justify-between">
+            <div>
+              <div className="font-mono text-[11px] font-bold text-[#93C5FD]">KEEP</div>
+              <div className="text-[11px] text-[#9AA8BF] mt-0.5">
+                Aktiv, gekoppelt (BTHPORT) &amp; HID geschützt
+              </div>
+            </div>
+            <div
+              data-testid="assessment-keep-count"
+              className="font-mono text-xl font-bold text-[#93C5FD] tabular-nums"
+            >
+              {assessment.keepCount}
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Live Before-After Verification Diff Card (Module 7) */}
       {state.lastVerificationDiff && (
@@ -365,10 +443,10 @@ export function DashboardView({
         <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
           <div>
             <h2 className="text-sm font-semibold text-[#E6ECF5]">
-              Schnell-Reparatur-Presets (Symptom-basiert)
+              Gezielte Symptom-Reparaturen (Mit Pflicht-Backup)
             </h2>
             <p className="text-xs text-[#7C8CA8] mt-0.5">
-              Deterministische Fach-Playbooks mit Vorher-Snapshot — respektieren den aktiven Dry-Run-Status.
+              Führt gezielte Einzel-Playbooks sofort mit automatischem .reg- &amp; JSON-Snapshot aus.
             </p>
           </div>
 
@@ -378,7 +456,7 @@ export function DashboardView({
             className="text-xs text-[#60A5FA] hover:text-[#93C5FD] inline-flex items-center gap-1.5"
           >
             <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Komplettes 7-Module-Reparaturskript exportieren (.ps1)</span>
+            <span>1-Klick-AutoFix-Skript exportieren (BT-Sanitizer-AutoFix.ps1)</span>
           </button>
         </div>
 
@@ -472,54 +550,6 @@ export function DashboardView({
           </div>
         </div>
       </section>
-
-      {/* Live Repair Confirmation Modal */}
-      {confirmCleanupOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="confirm-cleanup-title"
-          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
-        >
-          <div className="bg-[#111723] border border-[#354461] rounded-lg max-w-md w-full p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <ShieldCheck className="w-5 h-5 text-[#60A5FA] shrink-0 mt-0.5" aria-hidden="true" />
-              <div>
-                <h3 id="confirm-cleanup-title" className="text-sm font-semibold text-white">
-                  Live-Reparatur mit Pflicht-Backup bestätigen
-                </h3>
-                <p className="text-xs text-[#9AA8BF] mt-1.5 leading-relaxed">
-                  Es werden{' '}
-                  <strong className="text-white">{ghostCount} Ghost-/Unplugged-Geräte</strong>,{' '}
-                  <strong className="text-white">{blockedComCount} verwaiste COM-Ports</strong> sowie
-                  inkonsistente Audio-/Pairing-Caches bereinigt. Vorab wird automatisch ein{' '}
-                  <span className="font-mono text-[#CBD5E7]">.reg</span>- &amp; JSON-Snapshot angelegt. Aktive BT-Eingabegeräte ({protectedHidCount}) bleiben geschützt.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => setConfirmCleanupOpen(false)}
-                className="px-3.5 py-1.5 text-xs font-medium bg-[#161E2E] hover:bg-[#1E2A42] border border-[#26334B] text-[#DCE4F2] rounded-md"
-              >
-                Abbrechen
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmCleanupOpen(false);
-                  onRunRecommendedCleanup();
-                }}
-                className="px-3.5 py-1.5 text-xs font-semibold bg-[#2B7FFF] hover:bg-[#3A8BFF] text-white rounded-md"
-              >
-                Jetzt mit Backup reparieren
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

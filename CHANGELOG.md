@@ -6,15 +6,12 @@ Alle wesentlichen Änderungen an **BT-Sanitizer Pro** werden in dieser Datei dok
 
 ## [1.0.0] — 2026
 
-### Neu
-- **Echte Windows-Reparatur-Engine (Electron)**: Gehärtete `contextBridge`-/IPC-Brücke (`electron/preload.cjs`, `electron/repairEngine.cjs`) mit `execFile`-Ausführung ohne Shell, UAC-Admin-Prüfung, Pflicht-Backups (`./backups/YYYY-MM-DD_HH-MM-SS/`) und Dry-Run-Simulation.
-- **Browser-Analyse- & Skript-Modus**: Transparenter Umgebungsmodus für GitHub Pages mit 1-Klick-Download des vollständigen PowerShell-Reparaturskripts `BT-Sanitizer-Repair.ps1` (inkl. `-DryRun` und `-RollbackSecurity`).
-- **7 Reparatur- & Diagnosemodule**:
-  1. Multi-Chain Ghost- & Phantom-Device-Bereinigung mit HID-Eingabegeräte-Lockout-Schutz.
-  2. ComDB-Bitmasken-Heilung für verwaiste BT-SPP-Ports unter strengem Schutz von `COM1`/`COM2` und aktiven `SERIALCOMM`-Ports.
-  3. Bluetooth-Audio- & Pairing-Loop-Reparatur (MMDevices, optionale `SCOEnabled=0`-HFP-Deaktivierung, geordneter Neustart von `BTAGService`, `bthserv`, `DeviceAssociationService`, `Audiosrv`).
-  4. Automatisierter Gerätefehler-Assistent für Problemcodes `10`, `22`, `28`, `31`, `43` und `45`.
-  5. DriverStore-Hygiene (`pnputil /delete-driver oemXX.inf` strikt ohne `/force`).
-  6. Wissenschaftliches Security-Hardening nach **NIST SP 800-121 Rev. 2**, Anti-KNOB (`CVE-2019-9506`, 16 Bytes / 128-Bit oder 7 Bytes / 56-Bit), `BTHUSB Event-ID 49`-Erkennung, BlueToolkit-/BTVS-Verifikationshinweisen und 1-Klick-Rollback.
-  7. Pflicht-Backup (.reg + JSON + `Checkpoint-Computer`-Fallback), Live-Vorher-Nachher-Verifikation und Audit-Export (Markdown, JSON, CSV, TXT).
-- **1-Klick Portable Windows-.exe & CI/CD**: `1_KLICK_EXE_BAUEN.bat`, `packaging/build_exe.ps1` (mit Node-PATH-Fallback und EBUSY-Retry-Schutz) sowie GitHub Actions Workflows (`ci-and-pages.yml`, `build-windows-exe.yml`).
+### Neu & Verbessert
+- **Paket 1 — Sprachunabhängiger UTF-8-Scanner**: Zwingender UTF-8-Preamble für PowerShell 5.1 (`[Console]::OutputEncoding`), strukturierte JSON-Ausgabe, sprachunabhängige Treiberabfrage via CIM `Win32_PnPSignedDriver` statt lokalisierter `pnputil`-Textauswertung sowie explizite Fehlerdiagnose statt stiller `0`-Werte.
+- **Paket 2 — Strikt idempotente Registry-Policies & Single Source of Truth**: Aktuelle Werte unter `HKLM\SYSTEM\CurrentControlSet\Policies\Hardware\Bluetooth` werden vor dem Schreiben ausgelesen; ausschließlich abweichende Schlüssel werden geändert. Backups und `Checkpoint-Computer` starten erst bei mindestens einer echten Änderung; das Windows-24-Stunden-Limit wird sauber als `[INFO]` protokolliert.
+- **Paket 3 — Wissenschaftliche Auto-Engine (`Evaluate → Decide → Act`)**: Transparente Klassifizierung aller Befunde in `SAFE_AUTO`, `WARN_MANUAL` und `KEEP`, echte `BTHPORT\Parameters\Devices`-Pairing-Whitelist gegen Fehllöschung offline geschalteter gekoppelter Geräte, aktiver HID-Lockout-Schutz, `BTHUSB Event-ID 48`-Kompatibilitäts-Wächter und sichere `WARN_MANUAL`-Einstufung alter OEM-Treiberpakete.
+- **Paket 4 — Elevierter Autostart (`\SanizerAutoGuard`) & Single-Instance**: Windows-Aufgabenplanung mit `LogonTrigger` (`PT15S`), `InteractiveToken`, `HighestAvailable`, Akku-Freigabe und `IgnoreNew` sowie Single-Instance-Lock (Electron `requestSingleInstanceLock` & Python Windows Named Mutex).
+- **Paket 5 — System-Tray-Hintergrundmodus**: `--tray --auto-optimize`, dynamisches Ampel-Icon (Grün/Gelb/Rot), 6-Punkte-Kontextmenü, Schließen-minimiert-in-Tray und selektive Windows-Benachrichtigungen nur bei Änderungen oder Warnungen.
+- **Paket 6 — Integrierte Ansicht „Anleitung & Hilfe“ & CLI `--help`**: Schnellstart, Legende (`SAFE_AUTO`/`WARN_MANUAL`/`KEEP`), Backup-/Rollback-Leitfaden, Fehlerbehebung (inkl. Event-ID 48) und Datenschutz-Erklärung.
+- **Paket 7 — Hygiene, Zero-PII & `%LOCALAPPDATA%\Sanizer\`**: Alle Laufzeitdaten (Backups, Logs, Config) liegen sauber unter `%LOCALAPPDATA%\Sanizer\`; neues `build_release.ps1` mit Clean-Build, Zero-PII-Scanner und `SHA256SUMS.txt` sowie `--uninstall-cleanup`.
+- **Paket 8 — Release- & Plattform-Artefakte**: Multi-Resolution `packaging/sanizer.ico`, `packaging/version_info.txt`, DPI-aware `packaging/uac_manifest.xml`, Inno Setup `packaging/installer.iss` und WinGet-Manifeste (`packaging/winget/Tiktakticus.Sanizer*.yaml`).

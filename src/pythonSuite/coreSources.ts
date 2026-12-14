@@ -678,56 +678,138 @@ class BluetoothForensicScanner:
             services.append(ServiceStatusEntry(name=svc, display_name=display, state=state, start_type=start))
         return services
 
+    def scan_paired_bthport_macs(self) -> set[str]:
+        """Liest alle gekoppelten MAC-Adressen aus BTHPORT\\Parameters\\Devices (strikte Whitelist)."""
+        paired: set[str] = set()
+        if sys.platform != "win32" or winreg is None:
+            return paired
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices",
+                0,
+                winreg.KEY_READ,
+            ) as key:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(key, idx)
+                        idx += 1
+                        clean = re.sub(r"[^0-9A-Fa-f]", "", sub).upper()
+                        if len(clean) == 12:
+                            paired.add(clean)
+                    except OSError:
+                        break
+        except OSError as exc:
+            if self._log:
+                self._log("RegEnumKey(BTHPORT\\Parameters\\Devices)", 5, f"Hinweis: {exc}")
+        return paired
+
+    def run_powershell_utf8(self, script: str, timeout: int = 25) -> tuple[int, str, str]:
+        """Erzwingt UTF-8 in PowerShell 5.1 (verhindert CP850/CP1252-Umlaut-Abbrueche)."""
+        preamble = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+        )
+        full_script = preamble + script
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", full_script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=timeout,
+            )
+            if proc.returncode != 0 and self._log:
+                self._log("powershell.exe (UTF-8)", proc.returncode, f"STDERR: {(proc.stderr or '').strip()[:260]}")
+            return proc.returncode, proc.stdout or "", proc.stderr or ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            if self._log:
+                self._log("powershell.exe (UTF-8)", -1, f"Subprozess-Fehler: {exc}")
+            return -1, "", str(exc)
+
     def scan_driver_packages(self) -> list[DriverPackageEntry]:
-        rc, out = run_hidden(["pnputil.exe", "/enum-drivers"], self._log)
+        """Sprachunabhaengige Treiberabfrage via CIM Win32_PnPSignedDriver (kein pnputil-Text-Parsing)."""
+        ps = (
+            "$rows = @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | "
+            "Where-Object { $_.DeviceClass -eq 'BLUETOOTH' } | "
+            "Select-Object DeviceName, InfName, DriverVersion, DriverProviderName, HardWareID, DeviceID); "
+            "$rows | ConvertTo-Json -Depth 4 -Compress"
+        )
+        rc, out, err = self.run_powershell_utf8(ps)
         if rc != 0:
+            if self._log:
+                self._log("Get-CimInstance Win32_PnPSignedDriver", rc, f"CIM-Scan fehlgeschlagen: {err.strip()}")
             return []
+        raw_text = re.split(r"\\r?\\n\\r?\\n", out.strip())[0] if out.strip() else "[]"
+        try:
+            parsed = json.loads(raw_text)
+            items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        except json.JSONDecodeError as exc:
+            if self._log:
+                self._log("Get-CimInstance Win32_PnPSignedDriver", -2, f"JSON-Parserfehler: {exc}")
+            return []
+
         packages: list[DriverPackageEntry] = []
-        blocks = re.split(r"\\r?\\n\\r?\\n", out)
-        for blk in blocks:
-            if "Bluetooth" not in blk and "bth" not in blk.lower():
+        seen: set[tuple[str, str]] = set()
+        for row in items:
+            inf = str(row.get("InfName") or "").strip().lower()
+            if not inf:
                 continue
-            pub = re.search(r"oem\\d+\\.inf", blk, re.IGNORECASE)
-            orig = re.search(r"(?:Original Name|Ursprünglicher Name)\\s*:\\s*(.+)", blk)
-            prov = re.search(r"(?:Provider Name|Anbietername)\\s*:\\s*(.+)", blk)
-            ver = re.search(r"(?:Driver Version|Treiberversion)\\s*:\\s*([\\d/\\.-]+)\\s+([\\d\\.]+)", blk)
-            if pub:
-                packages.append(
-                    DriverPackageEntry(
-                        published_name=pub.group(0),
-                        original_name=orig.group(1).strip() if orig else "unbekannt.inf",
-                        provider=prov.group(1).strip() if prov else "Unbekannt",
-                        class_name="Bluetooth",
-                        date=ver.group(1) if ver else "—",
-                        version=ver.group(2) if ver else "—",
-                    )
+            hw_id = str(row.get("HardWareID") or row.get("DeviceID") or "").strip()
+            key = (inf, hw_id.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            packages.append(
+                DriverPackageEntry(
+                    published_name=inf,
+                    original_name=str(row.get("DeviceName") or inf),
+                    provider=str(row.get("DriverProviderName") or "Unbekannt"),
+                    class_name="Bluetooth",
+                    date="—",
+                    version=str(row.get("DriverVersion") or "0.0.0.0"),
+                    in_use=bool(row.get("DeviceID")),
                 )
-        # Markiere veraltete Duplikate gleichen Originalnamens
+            )
+
+        # Markiere veraltete unbenutzte oem*.inf Duplikate gleicher Hardware-ID als WARN_MANUAL
         by_orig: dict[str, list[DriverPackageEntry]] = {}
         for p in packages:
-            by_orig.setdefault(p.original_name.lower(), []).append(p)
+            if re.match(r"^oem\\d+\\.inf$", p.published_name, re.IGNORECASE):
+                by_orig.setdefault(p.original_name.lower(), []).append(p)
         for group in by_orig.values():
             if len(group) > 1:
-                group.sort(key=lambda x: x.version, reverse=True)
+                group.sort(key=lambda x: tuple(int(n) for n in re.findall(r"\\d+", x.version) or [0]), reverse=True)
                 group[0].in_use = True
                 for dup in group[1:]:
-                    dup.is_outdated_duplicate = True
+                    if not dup.in_use:
+                        dup.is_outdated_duplicate = True
         return packages
 
     def scan_event_logs(self, limit: int = 25) -> list[EventLogItem]:
         ps = (
-            "Get-WinEvent -FilterHashtable @{LogName='System';"
+            "$ev = @(Get-WinEvent -FilterHashtable @{LogName='System';"
             "ProviderName=@('BTHUSB','BTHPORT','BTHLE','DeviceSetupManager');Level=@(1,2,3)} "
             f"-MaxEvents {limit} -ErrorAction SilentlyContinue | "
-            "Select-Object TimeCreated,ProviderName,Id,LevelDisplayName,Message | ConvertTo-Json -Compress"
+            "Select-Object @{N='TimeCreated';E={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},ProviderName,Id,LevelDisplayName,Message); "
+            "$ev | ConvertTo-Json -Depth 4 -Compress"
         )
-        rc, out = run_hidden(["powershell.exe", "-NoProfile", "-Command", ps], self._log)
-        if rc != 0 or not out.strip():
+        rc, out, err = self.run_powershell_utf8(ps)
+        if rc != 0:
+            if self._log:
+                self._log("Get-WinEvent(Bluetooth)", rc, f"Event-Log-Fehler: {err.strip()}")
+            return []
+        if not out.strip():
             return []
         try:
             raw = json.loads(out)
-            items = raw if isinstance(raw, list) else [raw]
-        except json.JSONDecodeError:
+            items = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+        except json.JSONDecodeError as exc:
+            if self._log:
+                self._log("Get-WinEvent(Bluetooth)", -2, f"JSON-Parserfehler im Event-Log: {exc}")
             return []
 
         events: list[EventLogItem] = []
@@ -735,6 +817,12 @@ class BluetoothForensicScanner:
             src = str(item.get("ProviderName", "BTHPORT"))
             eid = int(item.get("Id", 0))
             msg = str(item.get("Message", "")).strip()
+            if src == "BTHUSB" and eid == 48:
+                expl = "Kompatibilitaets-Waechter: Altgeraet wegen MinimumEncryptionKeySize abgelehnt (7-Byte-Modus oder Rollback empfohlen)."
+            elif src == "BTHUSB" and eid == 49:
+                expl = "KNOB-Indikator: Verbindung mit zu kurzer Schluessellaenge abgelehnt."
+            else:
+                expl = f"Windows-Ereignis {src} (ID {eid}) protokolliert."
             events.append(
                 EventLogItem(
                     timestamp=str(item.get("TimeCreated", "")),
@@ -742,7 +830,7 @@ class BluetoothForensicScanner:
                     event_id=eid,
                     level=str(item.get("LevelDisplayName", "Warnung")),
                     message=msg,
-                    explanation=f"Windows-Ereignis {src} (ID {eid}) deutet auf Stack-/Treiber- oder Cache-Inkonsistenz hin.",
+                    explanation=expl,
                 )
             )
         return events
@@ -771,6 +859,12 @@ class BluetoothForensicScanner:
 
     def run_full_scan(self) -> ScanReport:
         devices, has_adapter = self.scan_pnp_devices()
+        paired_macs = self.scan_paired_bthport_macs()
+        for dev in devices:
+            compact = dev.mac_address.replace(":", "").upper()
+            if (not dev.is_present) and compact in paired_macs:
+                dev.status = DeviceStatus.ABSENT_PAIRED
+                dev.is_paired = True
         comdb_raw, com_ports = self.scan_comdb_ports(devices)
         report = ScanReport(
             timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -793,17 +887,20 @@ class BluetoothForensicScanner:
 `;
 
 export const CORE_CLEANER_PY = `"""
-BT-Sanitizer Pro — Modul B (Sicherheits- & Backup-Layer) & Modul C (Präzisions-Bereinigungs-Engine).
+BT-Sanitizer Pro — Modul B (Sicherheits- & Backup-Layer), Modul C (Idempotente Auto-Engine)
+sowie Windows-Aufgabenplanung (\\SanizerAutoGuard) und --uninstall-cleanup.
 """
 from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
-from typing import Iterable
+from typing import Any, Iterable
 
-from core.models import BluetoothDevice, ComPortInfo, ScanReport
+from core.models import BluetoothDevice, ComPortInfo, DeviceStatus, ScanReport
 from core.scanner import LogCallback, is_user_admin, run_hidden
 
 if sys.platform == "win32":
@@ -811,12 +908,79 @@ if sys.platform == "win32":
 else:
     winreg = None  # type: ignore[assignment]
 
+POLICY_REG_SUBKEY = r"SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth"
+POLICY_REG_FULL = f"HKLM\\\\{POLICY_REG_SUBKEY}"
+TASK_NAME = "SanizerAutoGuard"
+
+
+def resolve_sanizer_data_root() -> Path:
+    """Laufzeitdaten strikt getrennt vom Installationsverzeichnis unter %LOCALAPPDATA%\\Sanizer."""
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        root = Path(local_app) / "Sanizer"
+    else:
+        root = Path.home() / ".sanizer"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def get_autostart_status() -> bool:
+    if sys.platform != "win32":
+        return False
+    rc, _ = run_hidden(["schtasks.exe", "/Query", "/TN", f"\\\\{TASK_NAME}"])
+    return rc == 0
+
+
+def set_autostart_task(enabled: bool, exe_path: str | None = None, log_cb: LogCallback | None = None) -> tuple[bool, str]:
+    if sys.platform != "win32":
+        return False, "Autostart via Aufgabenplanung wird nur unter Windows unterstuetzt."
+    if not enabled:
+        rc, out = run_hidden(["schtasks.exe", "/Delete", "/TN", f"\\\\{TASK_NAME}", "/F"], log_cb)
+        return rc == 0, f"Task \\\\{TASK_NAME} entfernt."
+    target = (exe_path or sys.executable).replace("'", "''")
+    ps = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; "
+        "$u = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+        f"$a = New-ScheduledTaskAction -Execute '{target}' -Argument '--tray --auto-optimize'; "
+        "$t = New-ScheduledTaskTrigger -AtLogOn -User $u; $t.Delay = 'PT15S'; "
+        "$p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest; "
+        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; "
+        f"Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null"
+    )
+    rc, out = run_hidden(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], log_cb)
+    return rc == 0, (f"Autostart \\\\{TASK_NAME} aktiviert (PT15S, HighestAvailable)." if rc == 0 else out.strip())
+
+
+def run_uninstall_cleanup(remove_backups: bool = False, log_cb: LogCallback | None = None) -> str:
+    """Entfernt \\SanizerAutoGuard sowie Logs/Config; Backups bleiben standardmaessig erhalten."""
+    msgs: list[str] = []
+    if sys.platform == "win32":
+        _, msg = set_autostart_task(False, log_cb=log_cb)
+        msgs.append(msg)
+    root = resolve_sanizer_data_root()
+    logs_dir = root / "logs"
+    cfg_file = root / "config.json"
+    if logs_dir.exists():
+        shutil.rmtree(logs_dir, ignore_errors=True)
+    if cfg_file.exists():
+        cfg_file.unlink(missing_ok=True)
+    msgs.append("Logs & Config entfernt.")
+    if remove_backups:
+        bak_dir = root / "backups"
+        if bak_dir.exists():
+            shutil.rmtree(bak_dir, ignore_errors=True)
+        msgs.append("Backups explizit entfernt.")
+    else:
+        msgs.append(f"Backups bleiben sicher unter {root / 'backups'} erhalten.")
+    return " ".join(msgs)
+
 
 class SafetyBackupManager:
     """Erstellt datierte Registry-.reg-Exporte, JSON-Snapshots und Windows-Wiederherstellungspunkte."""
 
     def __init__(self, base_dir: Path | None = None, log_cb: LogCallback | None = None) -> None:
-        self.base_dir = base_dir or (Path.cwd() / "backups")
+        self.base_dir = base_dir or (resolve_sanizer_data_root() / "backups")
         self._log = log_cb
 
     def create_snapshot(self, report: ScanReport, reason: str, dry_run: bool = False) -> Path:
@@ -828,8 +992,6 @@ class SafetyBackupManager:
             return target_dir
 
         target_dir.mkdir(parents=True, exist_ok=True)
-
-        # 1. JSON-Geräteliste des Vorher-Zustands
         json_path = target_dir / "pre_clean_devices.json"
         payload = {
             "timestamp": datetime.now().isoformat(),
@@ -839,44 +1001,138 @@ class SafetyBackupManager:
         }
         json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        # 2. Registry-Exporte (COM Name Arbiter & BTHPORT\\Parameters\\Devices)
         reg_exports = [
             (r"HKLM\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter", target_dir / "com_name_arbiter.reg"),
             (r"HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices", target_dir / "bthport_devices.reg"),
-            (r"HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHLE\\Parameters", target_dir / "bthle_parameters.reg"),
+            (POLICY_REG_FULL, target_dir / "bt_policies.reg"),
         ]
         for reg_key, reg_file in reg_exports:
             run_hidden(["reg.exe", "export", reg_key, str(reg_file), "/y"], self._log)
 
-        # 3. Windows-Systemwiederherstellungspunkt (mit sauberem Fallback)
         ps_cmd = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
             f"Checkpoint-Computer -Description 'BT-Sanitizer Pro: {reason[:48]}' "
             "-RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop"
         )
         rc, out = run_hidden(["powershell.exe", "-NoProfile", "-Command", ps_cmd], self._log, timeout=45)
         if rc != 0 and self._log:
+            throttled = "24" in out or "1440" in out or "frequency" in out.lower()
             self._log(
-                "Checkpoint-Computer (Fallback)",
-                rc,
-                f"Computerschutz deaktiviert oder 24h-Limit aktiv — .reg & JSON-Backup sind dennoch vollständig gesichert. ({out.strip()[:120]})",
+                "Checkpoint-Computer ([INFO])",
+                0 if throttled else rc,
+                "[INFO] 24h-Checkpoint-Drosselung oder deaktivierter Computerschutz — .reg & JSON-Backup vollstaendig gesichert.",
             )
         return target_dir
 
 
 class PrecisionSanitizerEngine:
-    """Deterministische Bereinigungs-Engine mit Dry-Run-Modus und Eingabegeräte-Lockout-Schutz."""
+    """Deterministische, idempotente Auto-Engine (Evaluate -> Decide -> Act)."""
 
     def __init__(self, log_cb: LogCallback | None = None) -> None:
         self._log = log_cb
         self.backup_mgr = SafetyBackupManager(log_cb=log_cb)
+
+    def read_current_bt_policies(self) -> dict[str, int | None]:
+        keys = [
+            "EnableMinimumEncryptionKeySize",
+            "MinimumEncryptionKeySize",
+            "AllowDiscoverableMode",
+            "AllowAdvertising",
+            "AllowPrepairing",
+            "AllowPromptedProximalConnections",
+        ]
+        current: dict[str, int | None] = {k: None for k in keys}
+        if sys.platform != "win32" or winreg is None:
+            return current
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, POLICY_REG_SUBKEY, 0, winreg.KEY_READ) as reg_key:
+                for k in keys:
+                    try:
+                        val, _ = winreg.QueryValueEx(reg_key, k)
+                        current[k] = int(val)
+                    except OSError:
+                        current[k] = None
+        except OSError:
+            pass
+        return current
+
+    def enforce_bt_policies_idempotent(self, report: ScanReport, key_size: int = 16, dry_run: bool = False) -> int:
+        """Single Source of Truth: schreibt ausschliesslich abweichende Policy-Werte."""
+        desired = {
+            "EnableMinimumEncryptionKeySize": 1,
+            "MinimumEncryptionKeySize": 7 if key_size == 7 else 16,
+            "AllowDiscoverableMode": 0,
+            "AllowAdvertising": 0,
+            "AllowPrepairing": 0,
+            "AllowPromptedProximalConnections": 0,
+        }
+        actual = self.read_current_bt_policies()
+        changes = [(k, actual.get(k), v) for k, v in desired.items() if actual.get(k) != v]
+        if not changes:
+            if self._log:
+                self._log("PolicyDiff", 0, "System optimal: Alle 6 Policies bereits identisch (0 Schreibvorgaenge).")
+            return 0
+        self.backup_mgr.create_snapshot(report, "NIST-Anti-KNOB-Policies", dry_run=dry_run)
+        for name, old_val, new_val in changes:
+            cmd = ["reg.exe", "add", POLICY_REG_FULL, "/v", name, "/t", "REG_DWORD", "/d", str(new_val), "/f"]
+            if dry_run:
+                if self._log:
+                    self._log(f"[DRY-RUN] {' '.join(cmd)}", 0, f"{name}: {old_val} -> {new_val}")
+            else:
+                run_hidden(cmd, self._log)
+        return len(changes)
+
+    def evaluate_decide_act(self, report: ScanReport, unlocked_ids: set[str], dry_run: bool = False) -> dict[str, Any]:
+        """3-Stufen Auto-Engine: Assess -> Classify [SAFE_AUTO / WARN_MANUAL / KEEP] -> Execute SAFE_AUTO."""
+        has_event48 = any(e.source == "BTHUSB" and e.event_id == 48 for e in report.event_logs)
+        safe_ghosts = [d for d in report.devices if d.status == DeviceStatus.GHOST and not d.is_present and not d.is_paired]
+        orphan_ports = [c for c in report.com_ports if c.is_orphaned_blocked and not c.is_active_serialcomm and c.port_number > 2]
+        warn_drivers = [drv for drv in report.drivers if drv.is_outdated_duplicate and not drv.in_use]
+        actual_pol = self.read_current_bt_policies()
+        desired_pol = {
+            "EnableMinimumEncryptionKeySize": 1,
+            "MinimumEncryptionKeySize": 16,
+            "AllowDiscoverableMode": 0,
+            "AllowAdvertising": 0,
+            "AllowPrepairing": 0,
+            "AllowPromptedProximalConnections": 0,
+        }
+        policy_diff = [] if has_event48 else [k for k, v in desired_pol.items() if actual_pol.get(k) != v]
+
+        if not safe_ghosts and not orphan_ports and not policy_diff:
+            status = "warn" if (has_event48 or warn_drivers) else "optimal"
+            if self._log:
+                self._log("EvaluateDecideAct", 0, "System optimal — 0 Aenderungen erforderlich (kein Backup erstellt).")
+            return {
+                "status": status,
+                "changed": 0,
+                "warn_manual": len(warn_drivers) + (1 if has_event48 else 0),
+                "message": "System optimal — keine automatischen Aenderungen erforderlich.",
+            }
+
+        removed = 0
+        if safe_ghosts:
+            removed, _ = self.remove_pnp_devices(safe_ghosts, unlocked_ids, report, dry_run=dry_run)
+        freed = self.release_orphaned_com_ports(orphan_ports, report.comdb_raw, report, dry_run=dry_run) if orphan_ports else []
+        pol_changed = self.enforce_bt_policies_idempotent(report, key_size=16, dry_run=dry_run) if policy_diff else 0
+        total_changed = removed + len(freed) + pol_changed
+        return {
+            "status": "warn" if (has_event48 or warn_drivers) else "cleaned",
+            "changed": total_changed,
+            "warn_manual": len(warn_drivers) + (1 if has_event48 else 0),
+            "message": f"Auto-Engine: {removed} Ghosts, {len(freed)} COM-Ports, {pol_changed} Policies optimiert.",
+        }
 
     def remove_pnp_devices(
         self,
         devices: Iterable[BluetoothDevice],
         unlocked_ids: set[str],
         report: ScanReport,
-        dry_run: bool = True,
+        dry_run: bool = False,
     ) -> tuple[int, int]:
+        dev_list = list(devices)
+        if not dev_list:
+            return 0, 0
         if not dry_run and not is_user_admin():
             raise PermissionError("Administratorrechte (UAC) erforderlich für PnP-Entfernung.")
 
@@ -884,17 +1140,12 @@ class PrecisionSanitizerEngine:
         removed = 0
         skipped_protected = 0
 
-        for dev in devices:
-            if dev.is_active_input and dev.instance_id not in unlocked_ids:
+        for dev in dev_list:
+            if (dev.is_active_input or dev.is_paired) and dev.instance_id not in unlocked_ids:
                 skipped_protected += 1
                 if self._log:
-                    self._log(
-                        f"LockoutGuard({dev.friendly_name})",
-                        0,
-                        "GESCHÜTZT: Aktives Bluetooth-Eingabegerät wurde nicht entfernt.",
-                    )
+                    self._log(f"LockoutGuard({dev.friendly_name})", 0, "GESCHÜTZT: Aktiv/gekoppelt — nicht entfernt.")
                 continue
-
             cmd = ["pnputil.exe", "/remove-device", dev.instance_id]
             if dry_run:
                 if self._log:
@@ -911,8 +1162,11 @@ class PrecisionSanitizerEngine:
         com_ports: list[ComPortInfo],
         comdb_raw: bytes,
         report: ScanReport,
-        dry_run: bool = True,
+        dry_run: bool = False,
     ) -> list[int]:
+        targets = [p for p in com_ports if p.port_number > 2 and not p.is_active_serialcomm and p.is_orphaned_blocked]
+        if not targets:
+            return []
         if not dry_run and not is_user_admin():
             raise PermissionError("Administratorrechte (UAC) erforderlich für ComDB-Schreibzugriff.")
 
@@ -920,10 +1174,7 @@ class PrecisionSanitizerEngine:
         mask = bytearray(comdb_raw if len(comdb_raw) >= 32 else comdb_raw + bytes(32 - len(comdb_raw)))
         freed: list[int] = []
 
-        for port in com_ports:
-            # Niemals aktive Ports oder COM1/COM2 antasten
-            if port.port_number <= 2 or port.is_active_serialcomm or not port.is_orphaned_blocked:
-                continue
+        for port in targets:
             byte_idx = (port.port_number - 1) // 8
             bit_idx = (port.port_number - 1) % 8
             if mask[byte_idx] & (1 << bit_idx):
@@ -936,16 +1187,7 @@ class PrecisionSanitizerEngine:
                     else:
                         run_hidden(["pnputil.exe", "/remove-device", port.instance_id], self._log)
 
-        if not freed:
-            return []
-
-        if dry_run:
-            if self._log:
-                self._log(
-                    "[DRY-RUN] RegSetValueEx(ComDB)",
-                    0,
-                    f"Simuliert: Freigabe von {', '.join(f'COM{p}' for p in freed)}",
-                )
+        if not freed or dry_run:
             return freed
 
         if sys.platform == "win32" and winreg is not None:
@@ -956,33 +1198,23 @@ class PrecisionSanitizerEngine:
                 winreg.KEY_SET_VALUE,
             ) as key:
                 winreg.SetValueEx(key, "ComDB", 0, winreg.REG_BINARY, bytes(mask))
-            if self._log:
-                self._log("RegSetValueEx(ComDB)", 0, f"Freigegeben: {', '.join(f'COM{p}' for p in freed)}")
         return freed
 
-    def restart_service_sequence(self, service_names: list[str], dry_run: bool = True) -> None:
+    def restart_service_sequence(self, service_names: list[str], dry_run: bool = False) -> None:
         for svc in service_names:
-            if dry_run:
-                if self._log:
-                    self._log(f"[DRY-RUN] sc.exe stop {svc}", 0, "Simuliert")
-            else:
+            if not dry_run:
                 run_hidden(["sc.exe", "stop", svc], self._log)
         for svc in reversed(service_names):
-            if dry_run:
-                if self._log:
-                    self._log(f"[DRY-RUN] sc.exe start {svc}", 0, "Simuliert")
-            else:
+            if not dry_run:
                 run_hidden(["sc.exe", "start", svc], self._log)
 
-    def remove_outdated_driver(self, published_name: str, in_use: bool, dry_run: bool = True) -> bool:
+    def remove_outdated_driver(self, published_name: str, in_use: bool, dry_run: bool = False) -> bool:
         if in_use:
             if self._log:
                 self._log(f"pnputil /delete-driver {published_name}", 259, "Abgelehnt: Treiber aktiv (strikt ohne /force).")
             return False
         cmd = ["pnputil.exe", "/delete-driver", published_name]
         if dry_run:
-            if self._log:
-                self._log(f"[DRY-RUN] {' '.join(cmd)}", 0, "Simuliert: Sicheres Entfernen ohne /force.")
             return True
         rc, _ = run_hidden(cmd, self._log)
         return rc == 0

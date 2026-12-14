@@ -63,12 +63,33 @@ test('build_exe.bat and build_exe.ps1 compile via bt_sanitizer_pro.spec cleanly'
   assert.equal(ps1.includes('--uac-admin'), false);
 });
 
-test('core/scanner.py preserves valid single-backslash raw strings and regexes', () => {
+test('core/scanner.py uses UTF-8 PowerShell preamble, CIM Win32_PnPSignedDriver, and preserves valid raw strings', () => {
   const scanner = PYTHON_PROJECT_FILES.find((f) => f.path === 'core/scanner.py')?.content ?? '';
   assert.ok(scanner.includes('r"\\(COM(\\d+)\\)"'));
   assert.ok(scanner.includes('r"SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter"'));
-  assert.ok(scanner.includes('r"\\r?\\n\\r?\\n"'));
+  assert.ok(scanner.includes('Win32_PnPSignedDriver'));
+  assert.ok(scanner.includes('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8'));
+  assert.ok(scanner.includes('scan_paired_bthport_macs'));
   assert.equal(scanner.includes('r"\\\\(COM'), false);
+
+  const cleaner = PYTHON_PROJECT_FILES.find((f) => f.path === 'core/cleaner.py')?.content ?? '';
+  assert.ok(cleaner.includes('evaluate_decide_act'));
+  assert.ok(cleaner.includes('enforce_bt_policies_idempotent'));
+  assert.ok(cleaner.includes('run_uninstall_cleanup'));
+  assert.ok(cleaner.includes('SanizerAutoGuard'));
+
+  const mainPy = PYTHON_PROJECT_FILES.find((f) => f.path === 'main.py')?.content ?? '';
+  assert.ok(mainPy.includes('CreateMutexW'));
+  assert.ok(mainPy.includes('--uninstall-cleanup'));
+  assert.ok(mainPy.includes('--tray'));
+
+  const mainWin = PYTHON_PROJECT_FILES.find((f) => f.path === 'ui/main_window.py')?.content ?? '';
+  assert.ok(mainWin.includes('QSystemTrayIcon'));
+  assert.ok(mainWin.includes('Anleitung & Hilfe'));
+
+  const manifest = PYTHON_PROJECT_FILES.find((f) => f.path === 'uac_manifest.xml')?.content ?? '';
+  assert.ok(manifest.includes('PerMonitorV2'));
+  assert.ok(manifest.includes('requireAdministrator'));
 });
 
 test('createPythonProjectZip bundles package __init__.py files and all .exe build assets', async () => {

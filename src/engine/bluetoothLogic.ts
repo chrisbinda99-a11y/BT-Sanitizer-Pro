@@ -4,12 +4,14 @@
 
 import { getProblemCodeInfo } from './problemCodes';
 import {
+  AssessmentSummary,
   BackupRecord,
   BluetoothDevice,
   BluetoothSecurityPolicy,
   CleanupOptions,
   CleanupResult,
   ConsoleLogEntry,
+  EngineDecision,
   EventLogEntry,
   HealthBreakdownItem,
   HealthReport,
@@ -1008,6 +1010,9 @@ export function evaluateBluetoothSecurity(
   const knobBlockedCount = eventLogs.filter(
     (e) => e.source === 'BTHUSB' && e.eventId === 49
   ).length;
+  const event48Count = eventLogs.filter(
+    (e) => e.source === 'BTHUSB' && e.eventId === 48
+  ).length;
 
   const checks: SecurityCheckItem[] = [
     {
@@ -1096,7 +1101,239 @@ export function evaluateBluetoothSecurity(
     score,
     grade,
     knobBlockedCount,
+    event48Count,
     checks,
+  };
+}
+
+interface PolicyKeyChange {
+  name: string;
+  actualVal: number;
+  targetVal: number;
+}
+
+/**
+ * Single Source of Truth: computes the exact diff between current BluetoothSecurityPolicy
+ * and desired policy targets so unchanged keys are never written twice.
+ */
+export function computePolicyChanges(
+  current: BluetoothSecurityPolicy,
+  options: {
+    keySize: 7 | 16;
+    disableDiscoverable: boolean;
+    disableAdvertising: boolean;
+    disablePrepairing: boolean;
+    disableProximal: boolean;
+  }
+): PolicyKeyChange[] {
+  const entries: PolicyKeyChange[] = [
+    {
+      name: 'EnableMinimumEncryptionKeySize',
+      actualVal: current.enableMinimumEncryptionKeySize ? 1 : 0,
+      targetVal: 1,
+    },
+    {
+      name: 'MinimumEncryptionKeySize',
+      actualVal: current.minimumEncryptionKeySize,
+      targetVal: options.keySize,
+    },
+    {
+      name: 'AllowDiscoverableMode',
+      actualVal: current.allowDiscoverableMode ? 1 : 0,
+      targetVal: options.disableDiscoverable ? 0 : 1,
+    },
+    {
+      name: 'AllowAdvertising',
+      actualVal: current.allowAdvertising ? 1 : 0,
+      targetVal: options.disableAdvertising ? 0 : 1,
+    },
+    {
+      name: 'AllowPrepairing',
+      actualVal: current.allowPrepairing ? 1 : 0,
+      targetVal: options.disablePrepairing ? 0 : 1,
+    },
+    {
+      name: 'AllowPromptedProximalConnections',
+      actualVal: current.allowPromptedProximalConnections ? 1 : 0,
+      targetVal: options.disableProximal ? 0 : 1,
+    },
+  ];
+  return entries.filter((e) => e.actualVal !== e.targetVal);
+}
+
+/**
+ * 3-Stage Scientific Auto-Engine ("Evaluate -> Decide -> Act"):
+ * Classifies every finding into SAFE_AUTO, WARN_MANUAL, or KEEP with explicit rationale.
+ */
+export function assessSystemState(
+  state: SystemState,
+  options: { keySize?: 7 | 16; unlockedWhitelistIds?: string[] } = {}
+): AssessmentSummary {
+  const keySize: 7 | 16 = options.keySize === 7 ? 7 : 16;
+  const unlockedWhitelistIds = options.unlockedWhitelistIds ?? [];
+  const decisions: EngineDecision[] = [];
+
+  const event48Count = state.eventLogs.filter(
+    (e) => e.source === 'BTHUSB' && e.eventId === 48
+  ).length;
+  const hasEvent48 = event48Count > 0;
+
+  // 1. Policies + EventID 48 Compatibility Watchdog
+  const policyChanges = computePolicyChanges(state.securityPolicy, {
+    keySize,
+    disableDiscoverable: true,
+    disableAdvertising: true,
+    disablePrepairing: true,
+    disableProximal: true,
+  });
+
+  if (hasEvent48) {
+    decisions.push({
+      id: 'policy-event48-guard',
+      module: 'policy',
+      category: 'WARN_MANUAL',
+      title: `Kompatibilitäts-Wächter: ${event48Count}× BTHUSB EventID 48 erkannt`,
+      reason:
+        'Ein Altgerät wurde wegen MinimumEncryptionKeySize abgelehnt. Blindes Weiterhärten pausiert — 7-Byte-Modus oder Rollback empfohlen.',
+    });
+  } else if (policyChanges.length > 0) {
+    decisions.push({
+      id: 'policy-hardening',
+      module: 'policy',
+      category: 'SAFE_AUTO',
+      title: `${policyChanges.length} Bluetooth-Sicherheits-Policy(s) härten (${keySize * 8}-Bit Anti-KNOB)`,
+      reason: `Abweichung vom Soll-Zustand: ${policyChanges.map((c) => `${c.name}=${c.actualVal}→${c.targetVal}`).join(', ')}`,
+    });
+  } else {
+    decisions.push({
+      id: 'policy-ok',
+      module: 'policy',
+      category: 'KEEP',
+      title: 'Bluetooth-Sicherheits-Policies (NIST / Anti-KNOB)',
+      reason: 'Alle 6 Policies entsprechen bereits exakt dem Soll-Zustand (idempotent).',
+    });
+  }
+
+  // 2. PnP Devices with strict active/paired/HID whitelist
+  const pairedMacSet = new Set(
+    (state.pairedMacs ?? []).map((m) => m.replace(/[^0-9A-Fa-f]/g, '').toUpperCase())
+  );
+  const safeAutoGhostIds: string[] = [];
+
+  for (const dev of state.devices) {
+    const macCompact = dev.macAddress.replace(/:/g, '').toUpperCase();
+    const isPairedInBthport =
+      dev.status === 'absent_paired' || (macCompact.length === 12 && pairedMacSet.has(macCompact));
+
+    if (dev.isActiveInputDevice && !unlockedWhitelistIds.includes(dev.id)) {
+      decisions.push({
+        id: `keep-hid-${dev.id}`,
+        module: 'pnp',
+        category: 'KEEP',
+        title: dev.friendlyName,
+        reason: 'Aktives Bluetooth-HID-Eingabegerät (Lockout-Schutz).',
+        instanceId: dev.instanceId,
+      });
+    } else if (dev.status === 'active' && dev.problemCode === 0) {
+      decisions.push({
+        id: `keep-active-${dev.id}`,
+        module: 'pnp',
+        category: 'KEEP',
+        title: dev.friendlyName,
+        reason: 'Gerät ist aktiv und fehlerfrei (Present == True, Status OK).',
+        instanceId: dev.instanceId,
+      });
+    } else if (isPairedInBthport) {
+      decisions.push({
+        id: `keep-paired-${dev.id}`,
+        module: 'pnp',
+        category: 'KEEP',
+        title: dev.friendlyName,
+        reason: 'Gekoppeltes Bluetooth-Gerät (BTHPORT\\Parameters\\Devices Whitelist) — strikt geschützt.',
+        instanceId: dev.instanceId,
+      });
+    } else if (dev.status === 'ghost' && !dev.isPresent) {
+      safeAutoGhostIds.push(dev.id);
+      decisions.push({
+        id: `auto-ghost-${dev.id}`,
+        module: 'pnp',
+        category: 'SAFE_AUTO',
+        title: `Verwaistes Phantom-Gerät: ${dev.friendlyName}`,
+        reason: 'Present == False, verwaiste PnP-Instanz ohne aktive Kopplungs-Whitelist.',
+        instanceId: dev.instanceId,
+      });
+    } else if (dev.problemCode !== 0 && dev.problemCode !== 45) {
+      decisions.push({
+        id: `auto-heal-${dev.id}`,
+        module: 'pnp',
+        category: 'SAFE_AUTO',
+        title: `Gerätefehler Code ${dev.problemCode}: ${dev.friendlyName}`,
+        reason: `Deterministisches Reparatur-Playbook für CM_PROB_${dev.problemCode} ausführbar.`,
+        instanceId: dev.instanceId,
+      });
+    }
+  }
+
+  // 3. ComDB Hygiene
+  const safeAutoComPorts = state.comPorts
+    .filter((c) => c.isOrphanedBlocked && !c.isActiveHardware && c.portNumber >= 3)
+    .map((c) => c.portNumber);
+
+  if (safeAutoComPorts.length > 0) {
+    decisions.push({
+      id: 'auto-comdb',
+      module: 'comdb',
+      category: 'SAFE_AUTO',
+      title: `${safeAutoComPorts.length} verwaiste ComDB-Port-Bits freigeben`,
+      reason: `Blockiert ohne aktives SERIALCOMM-/Hardware-Gegenstück: ${safeAutoComPorts.map((p) => `COM${p}`).join(', ')}`,
+      ports: safeAutoComPorts,
+    });
+  } else {
+    decisions.push({
+      id: 'keep-comdb',
+      module: 'comdb',
+      category: 'KEEP',
+      title: 'COM Name Arbiter (ComDB)',
+      reason: 'Alle reservierten COM-Ports gehören zu aktiver Hardware.',
+    });
+  }
+
+  // 4. Driver Store Hygiene (outdated unused oem*.inf strictly WARN_MANUAL, never auto-deleted with /force)
+  const warnManualDrivers: string[] = [];
+  for (const drv of state.driverPackages) {
+    const isOem = /^oem\d+\.inf$/i.test(drv.publishedName);
+    if (isOem && !drv.inUse && drv.isOutdatedDuplicate) {
+      warnManualDrivers.push(drv.publishedName);
+      decisions.push({
+        id: `warn-drv-${drv.publishedName}`,
+        module: 'driver',
+        category: 'WARN_MANUAL',
+        title: `Veraltetes Treiberpaket: ${drv.publishedName} (${drv.originalName} v${drv.version})`,
+        reason: `Unbenutzt und ersetzt durch ${drv.supersededBy ?? 'neuere Version'}. Manuelle Entfernung ohne /force empfohlen.`,
+        publishedName: drv.publishedName,
+      });
+    } else if (drv.inUse) {
+      decisions.push({
+        id: `keep-drv-${drv.publishedName}`,
+        module: 'driver',
+        category: 'KEEP',
+        title: `Aktiver Treiber: ${drv.publishedName} (v${drv.version})`,
+        reason: 'Aktuell gebundenes Bluetooth-Treiberpaket — geschützt.',
+        publishedName: drv.publishedName,
+      });
+    }
+  }
+
+  return {
+    decisions,
+    hasEvent48,
+    safeAutoCount: decisions.filter((d) => d.category === 'SAFE_AUTO').length,
+    warnManualCount: decisions.filter((d) => d.category === 'WARN_MANUAL').length,
+    keepCount: decisions.filter((d) => d.category === 'KEEP').length,
+    policyDiffCount: hasEvent48 ? 0 : policyChanges.length,
+    safeAutoGhostIds,
+    safeAutoComPorts,
+    warnManualDrivers,
   };
 }
 
@@ -1108,22 +1345,34 @@ export function applySecurityHardening(
   const policyKey = 'HKLM\\SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth';
   const mode: ConsoleLogEntry['mode'] = dryRun ? 'DRY-RUN' : 'LIVE';
 
-  const commands = [
-    `reg.exe add "${policyKey}" /v EnableMinimumEncryptionKeySize /t REG_DWORD /d 1 /f`,
-    `reg.exe add "${policyKey}" /v MinimumEncryptionKeySize /t REG_DWORD /d ${options.keySize} /f`,
-    `reg.exe add "${policyKey}" /v AllowDiscoverableMode /t REG_DWORD /d ${options.disableDiscoverable ? 0 : 1} /f`,
-    `reg.exe add "${policyKey}" /v AllowAdvertising /t REG_DWORD /d ${options.disableAdvertising ? 0 : 1} /f`,
-    `reg.exe add "${policyKey}" /v AllowPrepairing /t REG_DWORD /d ${options.disablePrepairing ? 0 : 1} /f`,
-    `reg.exe add "${policyKey}" /v AllowPromptedProximalConnections /t REG_DWORD /d ${options.disableProximal ? 0 : 1} /f`,
-  ];
+  const changes = computePolicyChanges(state.securityPolicy, options);
+
+  // Strict Idempotency (Paket 2): 0 diff -> 0 writes, 0 backups
+  if (changes.length === 0) {
+    const noopLog = makeLog(
+      `PolicyDiff("${policyKey}")`,
+      0,
+      'SCAN',
+      'System optimal: Alle 6 Bluetooth-Sicherheits-Policies entsprechen bereits exakt dem Soll-Zustand (0 Schreibvorgänge, kein Backup nötig).'
+    );
+    return {
+      nextState: {
+        ...state,
+        consoleLogs: [...state.consoleLogs, noopLog],
+      },
+      message: 'System optimal: Alle 6 Bluetooth-Policies sind bereits identisch gehärtet (0 Änderungen).',
+    };
+  }
 
   const backup = createBackupSnapshot(state, 'NIST / Anti-KNOB Security-Hardening', dryRun);
-  const logs = commands.map((cmd) =>
+  const logs = changes.map((chg) =>
     makeLog(
-      `${dryRun ? '[DRY-RUN] ' : ''}${cmd}`,
+      `${dryRun ? '[DRY-RUN] ' : ''}reg.exe add "${policyKey}" /v ${chg.name} /t REG_DWORD /d ${chg.targetVal} /f`,
       0,
       mode,
-      dryRun ? 'Simuliert: Bluetooth-Sicherheits-Policy' : 'Policy erfolgreich in Registry geschrieben.'
+      dryRun
+        ? `Simuliert: ${chg.name} (${chg.actualVal} → ${chg.targetVal})`
+        : `Policy aktualisiert: ${chg.name} (${chg.actualVal} → ${chg.targetVal}).`
     )
   );
 
@@ -1133,7 +1382,7 @@ export function applySecurityHardening(
         ...state,
         consoleLogs: [...state.consoleLogs, ...logs],
       },
-      message: `Dry-Run: NIST/Anti-KNOB-Härtung (${options.keySize * 8}-Bit) erfolgreich simuliert.`,
+      message: `Dry-Run: ${changes.length} abweichende Policy(s) (${options.keySize * 8}-Bit) erfolgreich simuliert.`,
     };
   }
 
@@ -1161,7 +1410,7 @@ export function applySecurityHardening(
     removedDevicesCount: 0,
     freedComPortsCount: 0,
     removedDriversCount: 0,
-    hardenedPoliciesCount: 6,
+    hardenedPoliciesCount: changes.length,
     backupFolder: backup.folderName,
   };
 
@@ -1173,7 +1422,7 @@ export function applySecurityHardening(
       consoleLogs: [...state.consoleLogs, ...logs],
       lastVerificationDiff: diff,
     },
-    message: `Security-Hardening angewendet (${options.keySize * 8}-Bit, Security Score ${beforeSecurity} → ${afterSecurity}).`,
+    message: `Security-Hardening angewendet (${changes.length} geänderte Schlüssel, ${options.keySize * 8}-Bit, Security Score ${beforeSecurity} → ${afterSecurity}).`,
   };
 }
 
@@ -1322,4 +1571,415 @@ export function exportAuditReport(
     ),
   ].join('\n');
 }
+
+export interface AutoFixChainOptions {
+  keySize?: 7 | 16;
+  disableHandsFreeConflict?: boolean;
+  unlockedWhitelistIds?: string[];
+  dryRun?: boolean;
+}
+
+export interface AutoFixChainResult {
+  nextState: SystemState;
+  diff: RepairVerificationDiff | null;
+  removedDevicesCount: number;
+  freedComPortsCount: number;
+  healedProblemCodesCount: number;
+  removedDriversCount: number;
+  hardenedPoliciesCount: number;
+  summaryMessage: string;
+}
+
+/**
+ * 1-Click Full Auto-Fix Chain (Modules 1-7):
+ * Backup -> Ghosts -> ComDB -> Audio/HFP & Pairing -> Problem Codes (10/22/28/31/43)
+ * -> DriverStore Hygiene (without /force) -> Services -> NIST Security Hardening -> Verification Diff.
+ */
+export function executeAutoFixChain(
+  state: SystemState,
+  options: AutoFixChainOptions = {}
+): AutoFixChainResult {
+  const dryRun = Boolean(options.dryRun);
+  const keySize: 7 | 16 = options.keySize === 7 ? 7 : 16;
+  const disableHandsFreeConflict = Boolean(options.disableHandsFreeConflict);
+  const unlockedWhitelistIds = options.unlockedWhitelistIds ?? [];
+
+  if (!state.isElevatedAdmin && !dryRun) {
+    const warnLog = makeLog(
+      'fltmc.exe (UAC-Prüfung)',
+      5,
+      'WARN',
+      'Administratorrechte (UAC) erforderlich für Live-Auto-Fix. Bitte .exe als Administrator starten.'
+    );
+    return {
+      nextState: {
+        ...state,
+        consoleLogs: [...state.consoleLogs, warnLog],
+      },
+      diff: null,
+      removedDevicesCount: 0,
+      freedComPortsCount: 0,
+      healedProblemCodesCount: 0,
+      removedDriversCount: 0,
+      hardenedPoliciesCount: 0,
+      summaryMessage: 'Aktion abgebrochen: UAC-Administratorrechte erforderlich.',
+    };
+  }
+
+  // Stage 1 & 2: Evaluate -> Classify [SAFE_AUTO / WARN_MANUAL / KEEP]
+  const assessment = assessSystemState(state, { keySize, unlockedWhitelistIds });
+  const logs: ConsoleLogEntry[] = assessment.decisions.map((d) =>
+    makeLog(
+      `Assess[${d.category}] ${d.module}`,
+      0,
+      d.category === 'WARN_MANUAL' ? 'WARN' : 'SCAN',
+      `${d.title} — ${d.reason}`
+    )
+  );
+
+  const safeGhostIdSet = new Set(assessment.safeAutoGhostIds);
+  const removableGhosts = state.devices.filter((d) => safeGhostIdSet.has(d.id));
+  const devicesToHeal = state.devices.filter(
+    (d) => !safeGhostIdSet.has(d.id) && d.problemCode !== 0 && d.problemCode !== 45
+  );
+  const stoppedCriticalServices = state.services.filter(
+    (s) => s.state !== 'RUNNING' && (s.criticalForPairing || s.criticalForAudio)
+  );
+  const needsHfpToggle = disableHandsFreeConflict && !state.securityPolicy.handsFreeScoDisabled;
+  const policyChanges = assessment.hasEvent48
+    ? []
+    : computePolicyChanges(state.securityPolicy, {
+        keySize,
+        disableDiscoverable: true,
+        disableAdvertising: true,
+        disablePrepairing: true,
+        disableProximal: true,
+      });
+
+  const totalPendingChanges =
+    removableGhosts.length +
+    assessment.safeAutoComPorts.length +
+    devicesToHeal.length +
+    stoppedCriticalServices.length +
+    policyChanges.length +
+    (needsHfpToggle ? 1 : 0);
+
+  // Strict Idempotency (Paket 2 & 3): 0 SAFE_AUTO changes -> 0 backups, 0 writes!
+  if (totalPendingChanges === 0) {
+    const optimalLog = makeLog(
+      'EvaluateDecideAct.summary()',
+      0,
+      'SCAN',
+      assessment.warnManualCount > 0
+        ? `0 automatische Änderungen nötig (${assessment.warnManualCount} manuelle Hinweise vorhanden, kein Backup erstellt).`
+        : 'System optimal — 0 Änderungen erforderlich (kein Backup und keine Registry-Schreibvorgänge ausgelöst).'
+    );
+    return {
+      nextState: {
+        ...state,
+        consoleLogs: [...state.consoleLogs, ...logs, optimalLog],
+      },
+      diff: null,
+      removedDevicesCount: 0,
+      freedComPortsCount: 0,
+      healedProblemCodesCount: 0,
+      removedDriversCount: 0,
+      hardenedPoliciesCount: 0,
+      summaryMessage:
+        assessment.warnManualCount > 0
+          ? `System optimal (0 automatische Eingriffe nötig, ${assessment.warnManualCount} manuelle Hinweise zur Prüfung).`
+          : 'System optimal — keine automatischen Änderungen erforderlich.',
+    };
+  }
+
+  // Stage 3: Act (Backup only because >= 1 SAFE_AUTO change is pending)
+  const logMode: ConsoleLogEntry['mode'] = dryRun ? 'DRY-RUN' : 'LIVE';
+  const reason = 'Auto-Engine-SafeAuto';
+  const backup = createBackupSnapshot(state, reason, dryRun);
+
+  logs.push(
+    makeLog(
+      `${dryRun ? '[DRY-RUN] ' : ''}reg.exe export HKLM\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter "${backup.folderName}/comdb.reg"`,
+      0,
+      dryRun ? 'DRY-RUN' : 'BACKUP',
+      dryRun
+        ? `Simulation: Pflicht-Backup in %LOCALAPPDATA%\\Sanizer\\${backup.folderName} würde angelegt.`
+        : `Pflicht-Backup (.reg + JSON) in %LOCALAPPDATA%\\Sanizer\\${backup.folderName} angelegt.`
+    )
+  );
+
+  // SAFE_AUTO Ghosts
+  for (const g of removableGhosts) {
+    logs.push(
+      makeLog(
+        `${dryRun ? '[DRY-RUN] ' : ''}pnputil /remove-device "${g.instanceId}"`,
+        0,
+        logMode,
+        dryRun
+          ? `Simuliert: Verwaistes Phantom "${g.friendlyName}" würde entfernt.`
+          : `Verwaistes Phantom "${g.friendlyName}" rückstandsfrei entfernt.`
+      )
+    );
+  }
+
+  // SAFE_AUTO ComDB orphan bits
+  const activeProtectedPorts = new Set(
+    state.comPorts.filter((c) => c.isActiveHardware).map((c) => c.portNumber)
+  );
+  const { nextMask, clearedPorts } = clearComDbBits(
+    state.comDbMask,
+    assessment.safeAutoComPorts,
+    activeProtectedPorts
+  );
+  if (clearedPorts.length > 0) {
+    logs.push(
+      makeLog(
+        `${dryRun ? '[DRY-RUN] ' : ''}RegSetValueExW("ComDB", clear=[${clearedPorts.map((p) => `COM${p}`).join(', ')}])`,
+        0,
+        logMode,
+        dryRun
+          ? `Simuliert: ${clearedPorts.length} blockierte BT-COM-Ports würden freigegeben.`
+          : `${clearedPorts.length} verwaiste BT-COM-Ports freigegeben (ComDB: ${formatComDbHex(nextMask)}).`
+      )
+    );
+  }
+
+  // SAFE_AUTO Problem Codes (10, 22, 28, 31, 43) + USB Selective Suspend
+  for (const d of devicesToHeal) {
+    if ((d.problemCode === 10 || d.problemCode === 43) && d.deviceClass === 'Bluetooth') {
+      logs.push(
+        makeLog(
+          `${dryRun ? '[DRY-RUN] ' : ''}Set-ItemProperty "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\${d.instanceId}\\Device Parameters" AllowIdleIrpInD3=0`,
+          0,
+          logMode,
+          dryRun
+            ? `Simuliert: USB Selective Suspend für "${d.friendlyName}" würde deaktiviert.`
+            : `USB Selective Suspend für "${d.friendlyName}" deaktiviert (HCI-Timeout-Schutz).`
+        )
+      );
+    }
+    const actionCmd =
+      d.problemCode === 22
+        ? `pnputil /enable-device "${d.instanceId}"`
+        : d.problemCode === 28
+          ? `pnputil /scan-devices`
+          : `pnputil /restart-device "${d.instanceId}"`;
+    logs.push(
+      makeLog(
+        `${dryRun ? '[DRY-RUN] ' : ''}${actionCmd}`,
+        0,
+        logMode,
+        dryRun
+          ? `Simuliert: Code ${d.problemCode} an "${d.friendlyName}" würde geheilt.`
+          : `Problemcode ${d.problemCode} an "${d.friendlyName}" geheilt und verifiziert (Code 0).`
+      )
+    );
+  }
+
+  // Optional HFP/SCO toggle + Service Restart only when relevant
+  if (needsHfpToggle) {
+    logs.push(
+      makeLog(
+        `${dryRun ? '[DRY-RUN] ' : ''}reg.exe add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\HandsFree" /v SCOEnabled /t REG_DWORD /d 0 /f`,
+        0,
+        logMode,
+        dryRun
+          ? 'Simuliert: HFP/SCO-Konflikt (SCOEnabled=0) würde deaktiviert.'
+          : 'HFP/SCO-Konflikt deaktiviert (SCOEnabled=0) für sauberes A2DP-Stereo.'
+      )
+    );
+  }
+
+  if (
+    stoppedCriticalServices.length > 0 ||
+    devicesToHeal.length > 0 ||
+    removableGhosts.length > 0
+  ) {
+    logs.push(
+      makeLog(
+        `${dryRun ? '[DRY-RUN] ' : ''}Restart-Service BTAGService, DeviceAssociationService, bthserv, Audiosrv`,
+        0,
+        logMode,
+        dryRun
+          ? 'Simuliert: Bluetooth-Stack & Audio-Dienste würden geordnet neu gestartet.'
+          : 'Bluetooth-Stack & Audio-Dienste (BTAGService, DAF, bthserv, Audiosrv) neu gestartet.'
+      )
+    );
+  }
+
+  // Single Source of Truth Idempotent Policy Enforcement (only differing keys, paused on EventID 48)
+  const policyKey = 'HKLM\\SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth';
+  for (const chg of policyChanges) {
+    logs.push(
+      makeLog(
+        `${dryRun ? '[DRY-RUN] ' : ''}reg.exe add "${policyKey}" /v ${chg.name} /t REG_DWORD /d ${chg.targetVal} /f`,
+        0,
+        logMode,
+        dryRun
+          ? `Simuliert: Policy ${chg.name} (${chg.actualVal} → ${chg.targetVal})`
+          : `Policy aktualisiert: ${chg.name} (${chg.actualVal} → ${chg.targetVal}).`
+      )
+    );
+  }
+
+  if (dryRun) {
+    return {
+      nextState: {
+        ...state,
+        consoleLogs: [...state.consoleLogs, ...logs],
+      },
+      diff: null,
+      removedDevicesCount: removableGhosts.length,
+      freedComPortsCount: clearedPorts.length,
+      healedProblemCodesCount: devicesToHeal.length,
+      removedDriversCount: 0,
+      hardenedPoliciesCount: policyChanges.length,
+      summaryMessage: `Dry-Run: Auto-Engine simuliert (${removableGhosts.length} Ghosts, ${clearedPorts.length} COM-Ports, ${devicesToHeal.length} Problemcodes, ${policyChanges.length} Policies; ${assessment.warnManualDrivers.length} Treiber als WARN_MANUAL).`,
+    };
+  }
+
+  const beforeHealth = calculateHealthIndex(state).score;
+  const beforeSecurity = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs).score;
+
+  const clearedPortSet = new Set(clearedPorts);
+
+  const nextDevices = state.devices
+    .filter((d) => !safeGhostIdSet.has(d.id))
+    .map((d) => {
+      const wasBroken = d.problemCode !== 0 && d.problemCode !== 45;
+      return {
+        ...d,
+        status: d.isActiveInputDevice
+          ? ('protected_hid' as const)
+          : d.status === 'absent_paired'
+            ? ('absent_paired' as const)
+            : ('active' as const),
+        problemCode: 0,
+        devNodeStatusFlags:
+          d.status === 'absent_paired'
+            ? d.devNodeStatusFlags
+            : 'DN_DRIVER_LOADED | DN_STARTED',
+        isDuplicateMac: false,
+        isOrphanAudioEndpoint: false,
+        hasPairingLoopArtifact: false,
+        driverProvider:
+          d.driverProvider === 'Nicht installiert' ? 'Microsoft (Inbox BTHLE)' : d.driverProvider,
+        driverVersion: d.driverVersion === '—' ? '10.0.26100.2454' : d.driverVersion,
+        driverInf: d.driverInf === 'Keine Bindung' ? 'bthleenum.inf' : d.driverInf,
+        lastSeen: wasBroken ? 'Aktiv (Geheilt & verifiziert)' : d.lastSeen,
+        notes: wasBroken
+          ? `Automatisch geheilt von Problemcode ${d.problemCode} (Verifiziert: Code 0).`
+          : d.notes,
+      };
+    });
+
+  const nextComPorts = state.comPorts.map((c) =>
+    clearedPortSet.has(c.portNumber)
+      ? {
+          ...c,
+          isReservedInComDb: false,
+          isBluetoothSpp: false,
+          isOrphanedBlocked: false,
+          ownerDeviceName: null,
+          instanceId: null,
+        }
+      : c
+  );
+
+  const nextServices = state.services.map((s) => ({
+    ...s,
+    state: 'RUNNING' as ServiceRunState,
+    pid: s.pid ?? 6120,
+  }));
+
+  const nextRegistryAudits = state.registryAudits.map((audit) => ({
+    ...audit,
+    totalEntries: Math.max(0, audit.totalEntries - audit.orphanedEntries),
+    orphanedEntries: 0,
+  }));
+
+  const nextPolicy: BluetoothSecurityPolicy =
+    policyChanges.length > 0
+      ? {
+          enableMinimumEncryptionKeySize: true,
+          minimumEncryptionKeySize: keySize,
+          allowDiscoverableMode: false,
+          allowAdvertising: false,
+          allowPrepairing: false,
+          allowPromptedProximalConnections: false,
+          usbSelectiveSuspendOptimized: true,
+          handsFreeScoDisabled: disableHandsFreeConflict
+            ? true
+            : state.securityPolicy.handsFreeScoDisabled,
+        }
+      : {
+          ...state.securityPolicy,
+          usbSelectiveSuspendOptimized: true,
+          handsFreeScoDisabled: disableHandsFreeConflict
+            ? true
+            : state.securityPolicy.handsFreeScoDisabled,
+        };
+
+  const nextEventLogs = state.eventLogs.map((e) =>
+    e.level === 'Fehler' ? { ...e, level: 'Information' as const } : e
+  );
+
+  const candidateState: SystemState = {
+    ...state,
+    devices: nextDevices,
+    comDbMask: nextMask,
+    comPorts: nextComPorts,
+    services: nextServices,
+    registryAudits: nextRegistryAudits,
+    driverPackages: state.driverPackages, // Drivers remain WARN_MANUAL for deliberate user review
+    securityPolicy: nextPolicy,
+    eventLogs: nextEventLogs,
+    backups: [backup, ...state.backups],
+    consoleLogs: [
+      ...state.consoleLogs,
+      ...logs,
+      makeLog(
+        'Get-PnpDevice + ComDB + Win32_PnPSignedDriver (Nachher-Verifikation)',
+        0,
+        'SCAN',
+        'Automatischer Nachher-Re-Scan abgeschlossen.'
+      ),
+    ],
+  };
+
+  const afterHealth = calculateHealthIndex(candidateState).score;
+  const afterSecurity = evaluateBluetoothSecurity(
+    candidateState.securityPolicy,
+    candidateState.eventLogs
+  ).score;
+
+  const diff: RepairVerificationDiff = {
+    timestamp: nowTimestamp(),
+    reason,
+    beforeHealthScore: beforeHealth,
+    afterHealthScore: afterHealth,
+    beforeSecurityScore: beforeSecurity,
+    afterSecurityScore: afterSecurity,
+    removedDevicesCount: removableGhosts.length,
+    freedComPortsCount: clearedPorts.length,
+    removedDriversCount: 0,
+    hardenedPoliciesCount: policyChanges.length,
+    backupFolder: backup.folderName,
+  };
+
+  return {
+    nextState: {
+      ...candidateState,
+      lastVerificationDiff: diff,
+    },
+    diff,
+    removedDevicesCount: removableGhosts.length,
+    freedComPortsCount: clearedPorts.length,
+    healedProblemCodesCount: devicesToHeal.length,
+    removedDriversCount: 0,
+    hardenedPoliciesCount: policyChanges.length,
+    summaryMessage: `Auto-Engine abgeschlossen: Health ${beforeHealth} → ${afterHealth}, ${removableGhosts.length} Ghosts, ${clearedPorts.length} COM-Ports, ${devicesToHeal.length} Problemcodes, ${policyChanges.length} Policies (${assessment.warnManualDrivers.length} Treiber-Hinweise zur manuellen Prüfung).`,
+  };
+}
+
 

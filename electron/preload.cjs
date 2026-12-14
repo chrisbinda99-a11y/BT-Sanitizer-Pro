@@ -4,10 +4,24 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('btSanitizerElectron', {
+const bridgeApi = {
   getEnvironment: () => ipcRenderer.invoke('bt:get-environment'),
   scanSystem: () => ipcRenderer.invoke('bt:scan-system'),
   runRepair: (request) => ipcRenderer.invoke('bt:run-repair', request),
+  runAutoFix: (options) => ipcRenderer.invoke('bt:run-auto-fix', options),
   rollbackSecurity: (options) => ipcRenderer.invoke('bt:rollback-security', options),
   openBackupsFolder: () => ipcRenderer.invoke('bt:open-backups-folder'),
-});
+  openLatestLog: () => ipcRenderer.invoke('bt:open-latest-log'),
+  getAutostartStatus: () => ipcRenderer.invoke('bt:get-autostart'),
+  setAutostart: (enabled) => ipcRenderer.invoke('bt:set-autostart', Boolean(enabled)),
+  runUninstallCleanup: (options) => ipcRenderer.invoke('bt:uninstall-cleanup', options),
+  onTrayAction: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, action) => callback(action);
+    ipcRenderer.on('bt:tray-action', handler);
+    return () => ipcRenderer.removeListener('bt:tray-action', handler);
+  },
+};
+
+contextBridge.exposeInMainWorld('btSanitizerElectron', bridgeApi);
+contextBridge.exposeInMainWorld('btSanitizer', bridgeApi);

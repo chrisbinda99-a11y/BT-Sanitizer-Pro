@@ -216,10 +216,36 @@ export interface SecurityCheckItem {
   explanation: string;
 }
 
+export type DecisionCategory = 'SAFE_AUTO' | 'WARN_MANUAL' | 'KEEP';
+
+export interface EngineDecision {
+  id: string;
+  module: 'policy' | 'pnp' | 'comdb' | 'driver' | 'service';
+  category: DecisionCategory;
+  title: string;
+  reason: string;
+  instanceId?: string;
+  publishedName?: string;
+  ports?: number[];
+}
+
+export interface AssessmentSummary {
+  decisions: EngineDecision[];
+  hasEvent48: boolean;
+  safeAutoCount: number;
+  warnManualCount: number;
+  keepCount: number;
+  policyDiffCount: number;
+  safeAutoGhostIds: string[];
+  safeAutoComPorts: number[];
+  warnManualDrivers: string[];
+}
+
 export interface SecurityAuditResult {
   score: number;
   grade: 'Gehärtet' | 'Solide' | 'Angreifbar' | 'Kritisch';
   knobBlockedCount: number;
+  event48Count: number;
   checks: SecurityCheckItem[];
 }
 
@@ -253,6 +279,9 @@ export interface ElectronEnvironment {
   isAdmin: boolean;
   appVersion: string;
   backupsPath?: string;
+  logsPath?: string;
+  autostartEnabled?: boolean;
+  autostartSupported?: boolean;
 }
 
 export interface ElectronRepairAction {
@@ -264,7 +293,9 @@ export interface ElectronRepairAction {
     | 'delete_driver'
     | 'service_restart'
     | 'clear_com_ports'
-    | 'harden_security';
+    | 'harden_security'
+    | 'disable_usb_selective_suspend'
+    | 'disable_hfp_sco';
   instanceId?: string;
   publishedName?: string;
   serviceName?: string;
@@ -292,27 +323,64 @@ export interface ElectronRepairResponse {
   summary: string;
 }
 
+export interface ElectronScanResponse {
+  supported: boolean;
+  scanFailed?: boolean;
+  isAdmin?: boolean;
+  timestamp?: string;
+  reason?: string;
+  scanData?: Record<string, unknown>;
+  log?: ConsoleLogEntry;
+}
+
+export interface ElectronAutoFixResponse extends ElectronRepairResponse {
+  beforeScan?: ElectronScanResponse;
+  afterScan?: ElectronScanResponse;
+  assessment?: {
+    decisions: EngineDecision[];
+    hasEvent48: boolean;
+    safeAutoCount: number;
+    warnManualCount: number;
+    keepCount: number;
+  };
+  counts?: {
+    removedGhosts: number;
+    freedComPorts: number;
+    healedProblemCodes: number;
+    removedDrivers: number;
+    hardenedPolicies: number;
+  };
+}
+
 export interface ElectronBridgeApi {
   getEnvironment: () => Promise<ElectronEnvironment>;
-  scanSystem: () => Promise<{
-    supported: boolean;
-    isAdmin?: boolean;
-    timestamp?: string;
-    reason?: string;
-    log?: ConsoleLogEntry;
-  }>;
+  scanSystem: () => Promise<ElectronScanResponse>;
   runRepair: (request: {
     reason: string;
     dryRun: boolean;
     actions: ElectronRepairAction[];
   }) => Promise<ElectronRepairResponse>;
+  runAutoFix: (options?: {
+    dryRun?: boolean;
+    keySize?: 7 | 16;
+    disableHandsFreeConflict?: boolean;
+  }) => Promise<ElectronAutoFixResponse>;
   rollbackSecurity: (options: { dryRun: boolean }) => Promise<ElectronRepairResponse>;
   openBackupsFolder: () => Promise<{ ok: boolean; path?: string; error?: string | null }>;
+  openLatestLog?: () => Promise<{ ok: boolean; path?: string; error?: string | null }>;
+  getAutostartStatus?: () => Promise<{ supported: boolean; enabled: boolean; taskName: string }>;
+  setAutostart?: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean; message: string }>;
+  runUninstallCleanup?: (options?: {
+    removeLogs?: boolean;
+    removeBackups?: boolean;
+  }) => Promise<{ ok: boolean; summary: string; actions: string[] }>;
+  onTrayAction?: (callback: (action: string) => void) => () => void;
 }
 
 declare global {
   interface Window {
     btSanitizerElectron?: ElectronBridgeApi;
+    btSanitizer?: ElectronBridgeApi;
   }
 }
 
@@ -334,5 +402,7 @@ export interface SystemState {
   consoleLogs: ConsoleLogEntry[];
   securityPolicy: BluetoothSecurityPolicy;
   lastVerificationDiff: RepairVerificationDiff | null;
+  pairedMacs?: string[];
+  scanError?: string | null;
 }
 

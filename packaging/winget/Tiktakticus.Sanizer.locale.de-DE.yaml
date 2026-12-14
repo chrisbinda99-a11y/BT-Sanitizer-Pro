@@ -1,0 +1,36 @@
+# Created for WinGet Community Repository (Schema v1.6.0)
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Tiktakticus
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Tiktakticus.Sanizer
+PackageVersion: 1.0.0
+PackageLocale: de-DE
+Publisher: Tiktakticus
+PublisherUrl: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+PublisherSupportUrl: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro/issues
+PrivacyUrl: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro/blob/main/PRIVACY.md
+Author: Tiktakticus
+PackageName: BT-Sanitizer Pro
+PackageUrl: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+License: MIT
+LicenseUrl: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Tiktakticus
+ShortDescription: Wissenschaftliches Windows-Bluetooth-Diagnose-, Auto-Reparatur- und Security-Hardening-Tool.
+Description: >-
+  BT-Sanitizer Pro (sanizer) analysiert, bereinigt und haertet das Windows-10/11-Bluetooth-Subsystem
+  vollstaendig lokal und ohne Telemetrie. Mit idempotenter Evaluate-Decide-Act-Auto-Engine,
+  BTHPORT-Whitelist, HID-Lockout-Schutz, NIST SP 800-121 / Anti-KNOB-Haertung, System-Tray-Modus
+  und automatischen Rollback-Backups unter %LOCALAPPDATA%\Sanizer\backups.
+Moniker: sanizer
+Tags:
+  - bluetooth
+  - windows
+  - diagnostics
+  - repair
+  - security
+  - nist
+  - utility
+ReleaseNotesUrl: https://github.com/chrisbinda99-a11y/bt-sanitizer-pro/blob/main/CHANGELOG.md
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

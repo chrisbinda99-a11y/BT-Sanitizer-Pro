@@ -85,22 +85,55 @@ export function SecurityHardeningView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-[#1C2537] text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-[#1C2537] text-xs">
             <div className="bg-[#0D131F] border border-[#1C2537] rounded-md p-3">
-              <div className="text-[#7C8CA8]">BTHUSB Event-ID 49 (KNOB-Indikator)</div>
+              <div className="text-[#7C8CA8]">BTHUSB Event-ID 49 (KNOB)</div>
               <div className="font-mono tabular-nums text-base font-semibold text-[#F4F7FC] mt-1">
-                {audit.knobBlockedCount} blockierte Downgrade-Versuche
+                {audit.knobBlockedCount} abgelehnt
+              </div>
+            </div>
+            <div
+              data-testid="event48-watchdog-card"
+              className={`border rounded-md p-3 ${
+                audit.event48Count > 0
+                  ? 'bg-[#261B0D] border-[#6B4A14]'
+                  : 'bg-[#0D131F] border-[#1C2537]'
+              }`}
+            >
+              <div className="text-[#7C8CA8]">Event-ID 48 (Kompatibilitäts-Wächter)</div>
+              <div
+                className={`font-mono tabular-nums text-base font-semibold mt-1 ${
+                  audit.event48Count > 0 ? 'text-[#FBBF24]' : 'text-[#4ADE80]'
+                }`}
+              >
+                {audit.event48Count > 0
+                  ? `${audit.event48Count}× Altgerät abgelehnt`
+                  : '0 Konflikte (Frei)'}
               </div>
             </div>
             <div className="bg-[#0D131F] border border-[#1C2537] rounded-md p-3">
-              <div className="text-[#7C8CA8]">Aktive Schlüssellängen-Policy</div>
+              <div className="text-[#7C8CA8]">Aktive Schlüssellänge</div>
               <div className="font-mono tabular-nums text-base font-semibold text-[#F4F7FC] mt-1">
                 {policy.enableMinimumEncryptionKeySize
                   ? `${policy.minimumEncryptionKeySize} Bytes (${policy.minimumEncryptionKeySize * 8}-Bit)`
-                  : 'Nicht erzwungen (Standard)'}
+                  : 'Standard (0)'}
               </div>
             </div>
           </div>
+
+          {audit.event48Count > 0 && (
+            <div
+              role="alert"
+              className="bg-[#231B0E] border border-[#5A4216] rounded-md p-3 text-xs text-[#FDE68A] flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-[#FBBF24] shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                Kompatibilitäts-Wächter aktiv: Windows meldete BTHUSB Event-ID 48. Die Auto-Engine
+                pausiert blindes Weiterhärten — wechseln Sie unten bei Bedarf auf 7 Bytes (56-Bit)
+                oder nutzen Sie den 1-Klick-Rollback.
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Action Panel: Hardening Controls & 1-Click Rollback */}

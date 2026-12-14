@@ -43,20 +43,45 @@ test('electron/main.cjs, preload.cjs, and repairEngine.cjs enforce security-by-d
   assert.ok(mainCjs.includes("'bt:get-environment'"));
   assert.ok(mainCjs.includes("'bt:scan-system'"));
   assert.ok(mainCjs.includes("'bt:run-repair'"));
+  assert.ok(mainCjs.includes("'bt:run-auto-fix'"));
   assert.ok(mainCjs.includes("'bt:rollback-security'"));
   assert.ok(mainCjs.includes("'bt:open-backups-folder'"));
+  assert.ok(mainCjs.includes("'bt:open-latest-log'"));
+  assert.ok(mainCjs.includes("'bt:get-autostart'"));
+  assert.ok(mainCjs.includes("'bt:set-autostart'"));
+  assert.ok(mainCjs.includes("'bt:uninstall-cleanup'"));
+  assert.ok(mainCjs.includes('requestSingleInstanceLock'));
+  assert.ok(mainCjs.includes('new Tray'));
 
   const preloadCjs = readRootFile('electron/preload.cjs');
   assert.ok(preloadCjs.includes('contextBridge.exposeInMainWorld'));
   assert.ok(preloadCjs.includes('btSanitizerElectron'));
+  assert.ok(preloadCjs.includes('btSanitizer'));
+  assert.ok(preloadCjs.includes('runAutoFix'));
+  assert.ok(preloadCjs.includes('setAutostart'));
+  assert.ok(preloadCjs.includes('runUninstallCleanup'));
 
   const engineCjs = readRootFile('electron/repairEngine.cjs');
   assert.ok(engineCjs.includes('execFile'));
   assert.equal(engineCjs.includes('shell: true'), false);
   assert.equal(engineCjs.includes("'/force'"), false);
+  assert.ok(engineCjs.includes('UTF8_PS_PREAMBLE'));
+  assert.ok(engineCjs.includes('Win32_PnPSignedDriver'));
+  assert.ok(engineCjs.includes('normalizeCimDriverPackages'));
+  assert.ok(engineCjs.includes('computePolicyDiff'));
+  assert.ok(engineCjs.includes('evaluateSystemFindings'));
+  assert.ok(engineCjs.includes('setAutostartTask'));
+  assert.ok(engineCjs.includes('runUninstallCleanup'));
   assert.ok(engineCjs.includes('sanitizeInstanceId'));
   assert.ok(engineCjs.includes('sanitizeOemInf'));
   assert.ok(engineCjs.includes('sanitizeComPort'));
+  assert.ok(engineCjs.includes('runAutoFixAll'));
+  assert.ok(engineCjs.includes('disable_usb_selective_suspend'));
+
+  const appTsx = readRootFile('src/App.tsx');
+  assert.ok(appTsx.includes('useState<boolean>(false)'), 'dryRun must default to false (Live-Modus)');
+  assert.ok(appTsx.includes('BT-Sanitizer-AutoFix.ps1'));
+  assert.ok(appTsx.includes('mapWindowsScanToSystemState'));
 });
 
 test('all .ts, .tsx, and .cjs files begin with the unified 3-line MIT-SPDX header', () => {
@@ -86,7 +111,9 @@ test('package.json electron-builder config, THIRD_PARTY_LICENSES.md, and complia
   assert.equal(pkg.build.appId, `io.github.chrisbinda99-a11y.${pkg.name}`);
   assert.equal(pkg.build.copyright, 'Copyright © 2026 Tiktakticus');
   assert.equal(pkg.build.directories.output, 'dist_exe');
+  assert.equal(pkg.build.win.icon, 'packaging/sanizer.ico');
   assert.deepEqual(pkg.build.win.target, ['portable']);
+  assert.equal(pkg.build.win.requestedExecutionLevel, 'requireAdministrator');
   assert.equal(pkg.build.win.artifactName, '${productName}-v${version}-Windows-Portable.exe');
 
   for (const requiredFile of [
@@ -116,6 +143,37 @@ test('package.json electron-builder config, THIRD_PARTY_LICENSES.md, and complia
       `THIRD_PARTY_LICENSES.md missing package ${dep}`
     );
   }
+});
+
+test('release readiness artifacts (sanizer.ico, build_release.ps1, version_info, uac_manifest, installer.iss, winget) are present and valid', () => {
+  const icoBuf = fs.readFileSync(path.join(ROOT, 'packaging/sanizer.ico'));
+  assert.equal(icoBuf.readUInt16LE(0), 0, 'ICO reserved header must be 0');
+  assert.equal(icoBuf.readUInt16LE(2), 1, 'ICO type must be 1');
+  assert.equal(icoBuf.readUInt16LE(4), 4, 'ICO must embed 4 resolutions (16, 32, 48, 256)');
+
+  const releasePs1 = readRootFile('build_release.ps1');
+  assert.ok(releasePs1.includes('Zero-PII'));
+  assert.ok(releasePs1.includes('SHA256SUMS.txt'));
+  assert.ok(releasePs1.includes('npm run build:exe'));
+
+  const versionInfo = readRootFile('packaging/version_info.txt');
+  assert.ok(versionInfo.includes('BT-Sanitizer Pro'));
+  assert.ok(versionInfo.includes('Tiktakticus'));
+
+  const uacManifest = readRootFile('packaging/uac_manifest.xml');
+  assert.ok(uacManifest.includes('requireAdministrator'));
+  assert.ok(uacManifest.includes('PerMonitorV2'));
+
+  const iss = readRootFile('packaging/installer.iss');
+  assert.ok(iss.includes('{autopf}\\Sanizer'));
+  assert.ok(iss.includes('--uninstall-cleanup'));
+
+  const wgVer = readRootFile('packaging/winget/Tiktakticus.Sanizer.yaml');
+  const wgInst = readRootFile('packaging/winget/Tiktakticus.Sanizer.installer.yaml');
+  const wgLoc = readRootFile('packaging/winget/Tiktakticus.Sanizer.locale.de-DE.yaml');
+  assert.ok(wgVer.includes('PackageIdentifier: Tiktakticus.Sanizer'));
+  assert.ok(wgInst.includes('InstallerType: inno'));
+  assert.ok(wgLoc.includes('Publisher: Tiktakticus'));
 });
 
 test('1_KLICK_EXE_BAUEN.bat, packaging/build_exe.ps1, vite.config.ts, .gitignore, and GitHub workflows are properly configured', () => {
@@ -167,7 +225,13 @@ test('1_KLICK_EXE_BAUEN.bat, packaging/build_exe.ps1, vite.config.ts, .gitignore
 test('repository contains zero email addresses and zero real secrets across all project files', () => {
   const emailRegex = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
   const secretRegex = /(AIza[0-9A-Za-z_-]{35}|ghp_[0-9A-Za-z]{36}|sk-[0-9A-Za-z]{32,})/;
-  const files = walkFiles(ROOT).filter((f) => !f.endsWith('bun.lock') && !f.endsWith('package-lock.json'));
+  const files = walkFiles(ROOT).filter(
+    (f) =>
+      !f.endsWith('bun.lock') &&
+      !f.endsWith('package-lock.json') &&
+      !f.endsWith('.ico') &&
+      !f.endsWith('.png')
+  );
   const emailHits: string[] = [];
   const secretHits: string[] = [];
   for (const file of files) {

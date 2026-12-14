@@ -117,7 +117,7 @@ import sys
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -127,10 +127,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -138,7 +140,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.cleaner import PrecisionSanitizerEngine
+from core.cleaner import (
+    PrecisionSanitizerEngine,
+    get_autostart_status,
+    resolve_sanizer_data_root,
+    run_uninstall_cleanup,
+    set_autostart_task,
+)
 from core.exe_builder import ExeBuildResult, ExePackageBuilder
 from core.models import BluetoothDevice, DeviceStatus, ScanReport, get_problem_info
 from core.scanner import BluetoothForensicScanner
@@ -170,15 +178,29 @@ class FunctionWorker(QRunnable):
             self.signals.error.emit(str(exc))
 
 
+def _make_tray_icon(hex_color: str) -> QIcon:
+    pix = QPixmap(16, 16)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setBrush(QColor(hex_color))
+    painter.setPen(QColor("#0B0F17"))
+    painter.drawEllipse(2, 2, 12, 12)
+    painter.end()
+    return QIcon(pix)
+
+
 class MainWindow(QMainWindow):
     _console_log_signal = Signal(str, int, str)
 
-    def __init__(self) -> None:
+    def __init__(self, start_in_tray: bool = False, auto_optimize: bool = False) -> None:
         super().__init__()
-        self.setWindowTitle("BT-Sanitizer Pro — Windows-Bluetooth-Forensik & Tiefenbereinigung")
+        self.setWindowTitle("BT-Sanitizer Pro — Windows-Bluetooth-Forensik & Auto-Engine")
         self.setMinimumSize(1200, 760)
         self.setStyleSheet(FLUENT_DARK_QSS)
 
+        self._is_quitting = False
+        self._auto_optimize_on_scan = auto_optimize
         self.pool = QThreadPool.globalInstance()
         self.report: ScanReport | None = None
         self.unlocked_hid_ids: set[str] = set()
@@ -190,7 +212,53 @@ class MainWindow(QMainWindow):
         self.exe_builder = ExePackageBuilder(log_cb=self.append_console_log)
 
         self._build_ui()
+        self._setup_tray()
         self.start_deep_scan()
+        if start_in_tray:
+            self.hide()
+
+    def _setup_tray(self) -> None:
+        self.tray = QSystemTrayIcon(_make_tray_icon("#22C55E"), self)
+        self.tray.setToolTip("BT-Sanitizer Pro — System optimal")
+        menu = QMenu(self)
+        act_open = QAction("Öffnen", self)
+        act_open.triggered.connect(self._show_and_raise)
+        act_opt = QAction("Jetzt prüfen & optimieren", self)
+        act_opt.triggered.connect(self._trigger_auto_optimize)
+        act_guide = QAction("Anleitung & Hilfe", self)
+        act_guide.triggered.connect(lambda: (self._show_and_raise(), self.switch_page(5)))
+        act_log = QAction("Letztes Log öffnen", self)
+        act_log.triggered.connect(self._open_logs_dir)
+        self.tray_autostart_act = QAction("Autostart beim Windows-Start", self)
+        self.tray_autostart_act.setCheckable(True)
+        self.tray_autostart_act.setChecked(get_autostart_status())
+        self.tray_autostart_act.triggered.connect(self._toggle_autostart)
+        act_quit = QAction("Beenden", self)
+        act_quit.triggered.connect(self._quit_app)
+        for act in (act_open, act_opt, act_guide, act_log):
+            menu.addAction(act)
+        menu.addSeparator()
+        menu.addAction(self.tray_autostart_act)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.show()
+
+    def _show_and_raise(self) -> None:
+        self.showNormal()
+        self.activateWindow()
+
+    def _quit_app(self) -> None:
+        self._is_quitting = True
+        self.tray.hide()
+        self.close()
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        if not self._is_quitting and hasattr(self, "tray") and self.tray.isVisible():
+            event.ignore()
+            self.hide()
+            return
+        super().closeEvent(event)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -218,11 +286,12 @@ class MainWindow(QMainWindow):
 
         self.nav_buttons: list[QPushButton] = []
         nav_labels = [
-            "Dashboard & Presets",
+            "Dashboard & Auto-Engine",
             "Geräte, Audio & Ghosts",
             "COM-Ports & Fehler-Assistent",
             "Stack, Dienste & Treiber",
             "Forensik & Backups",
+            "Anleitung & Hilfe",
         ]
         for idx, text in enumerate(nav_labels):
             btn = QPushButton(text)
@@ -233,8 +302,8 @@ class MainWindow(QMainWindow):
 
         sb_layout.addStretch()
 
-        self.dry_run_cb = QCheckBox("Dry-Run-Modus (Simulation)")
-        self.dry_run_cb.setChecked(True)
+        self.dry_run_cb = QCheckBox("Experten-Option: Dry-Run")
+        self.dry_run_cb.setChecked(False)
         sb_layout.addWidget(self.dry_run_cb)
 
         self.scan_btn = QPushButton("Tiefenanalyse starten")
@@ -251,6 +320,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._build_com_and_wizard_page())
         self.stack.addWidget(self._build_stack_page())
         self.stack.addWidget(self._build_forensics_page())
+        self.stack.addWidget(self._build_guide_page())
         body.addWidget(self.stack, 1)
 
         root.addLayout(body, 1)
@@ -444,6 +514,76 @@ class MainWindow(QMainWindow):
         self.event_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.event_table, 1)
         return page
+
+    def _build_guide_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("Anleitung & Hilfe — Evaluate -> Decide -> Act")
+        title.setFont(QFont("Segoe UI", 16, QFont.Weight.DemiBold))
+        layout.addWidget(title)
+
+        self.autostart_cb = QCheckBox("Autostart beim Windows-Start (\\SanizerAutoGuard, PT15S, HighestAvailable)")
+        self.autostart_cb.setChecked(get_autostart_status())
+        self.autostart_cb.toggled.connect(self._toggle_autostart)
+        layout.addWidget(self.autostart_cb)
+
+        guide = QTextEdit()
+        guide.setReadOnly(True)
+        guide.setPlainText(
+            "1. SCHNELLSTART: Evaluate -> Decide -> Act prueft sprachunabhaengig per UTF-8 & CIM.\\n"
+            "2. KLASSIFIZIERUNG:\\n"
+            "   - SAFE_AUTO: Abweichende NIST/Anti-KNOB-Policies, verwaiste Phantome (nicht in BTHPORT), verwaiste ComDB-Bits.\\n"
+            "   - WARN_MANUAL: Veraltete unbenutzte oem*.inf Treiber (ohne /force), BTHUSB EventID 48 Kompatibilitaets-Waechter.\\n"
+            "   - KEEP: Aktive Geraete, gekoppelte BTHPORT-MACs, aktive HID-Maeuse/Tastaturen, Inbox-Treiber.\\n"
+            "3. BACKUP & ROLLBACK: Alle Backups liegen unter %LOCALAPPDATA%\\\\Sanizer\\\\backups.\\n"
+            "4. AUTOSTART & TRAY: Schliessen (X) minimiert ins Tray; Beenden erfolgt ueber das Tray-Menue.\\n"
+            "5. DATENSCHUTZ: 100 % lokal, 0 % Telemetrie, 0 % Cloud, 0 % PII."
+        )
+        layout.addWidget(guide, 1)
+
+        row = QHBoxLayout()
+        btn_clean = QPushButton("Autostart & Logs bereinigen (--uninstall-cleanup)")
+        btn_clean.setObjectName("SecondaryButton")
+        btn_clean.clicked.connect(self._run_uninstall_cleanup_ui)
+        row.addWidget(btn_clean)
+        row.addStretch()
+        layout.addLayout(row)
+        return page
+
+    def _toggle_autostart(self, enabled: bool) -> None:
+        ok, msg = set_autostart_task(enabled, log_cb=self.append_console_log)
+        if hasattr(self, "tray_autostart_act"):
+            self.tray_autostart_act.setChecked(enabled and ok)
+        if hasattr(self, "autostart_cb"):
+            self.autostart_cb.blockSignals(True)
+            self.autostart_cb.setChecked(enabled and ok)
+            self.autostart_cb.blockSignals(False)
+        self.append_console_log("Autostart", 0 if ok else 1, msg)
+
+    def _trigger_auto_optimize(self) -> None:
+        if not self.report:
+            self._auto_optimize_on_scan = True
+            self.start_deep_scan()
+            return
+        res = self.cleaner.evaluate_decide_act(self.report, self.unlocked_hid_ids, dry_run=self.dry_run_cb.isChecked())
+        color = "#F59E0B" if res["status"] == "warn" else "#22C55E"
+        self.tray.setIcon(_make_tray_icon(color))
+        self.tray.setToolTip(f"BT-Sanitizer Pro — {res['message']}")
+        if res["changed"] > 0 or res["warn_manual"] > 0:
+            self.tray.showMessage("BT-Sanitizer Pro", res["message"])
+
+    def _run_uninstall_cleanup_ui(self) -> None:
+        summary = run_uninstall_cleanup(remove_backups=False, log_cb=self.append_console_log)
+        QMessageBox.information(self, "Bereinigung abgeschlossen", summary)
+
+    def _open_logs_dir(self) -> None:
+        logs_dir = resolve_sanizer_data_root() / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(str(logs_dir))  # type: ignore[attr-defined]
 
     def switch_page(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
@@ -657,8 +797,8 @@ class MainWindow(QMainWindow):
             )
 
     def _open_backup_dir(self) -> None:
-        bak_dir = Path.cwd() / "backups"
-        bak_dir.mkdir(exist_ok=True)
+        bak_dir = resolve_sanizer_data_root() / "backups"
+        bak_dir.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
             os.startfile(str(bak_dir))  # type: ignore[attr-defined]
 
@@ -688,17 +828,31 @@ class MainWindow(QMainWindow):
 `;
 
 export const MAIN_PY = `"""
-BT-Sanitizer Pro — Einstiegspunkt mit UAC-Elevation-Check.
+BT-Sanitizer Pro — Einstiegspunkt mit Windows Named Mutex (Single-Instance),
+CLI-Flags (--tray, --auto-optimize, --uninstall-cleanup, --help) und UAC-Elevation-Check.
 """
 from __future__ import annotations
 
+import argparse
 import ctypes
 import sys
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from core.cleaner import run_uninstall_cleanup
 from core.scanner import is_user_admin
 from ui.main_window import MainWindow
+
+ERROR_ALREADY_EXISTS = 183
+
+
+def acquire_single_instance_mutex() -> int | None:
+    if sys.platform != "win32":
+        return 1
+    handle = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\\\SanizerAutoGuardSingleInstance")
+    if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        return None
+    return int(handle)
 
 
 def request_uac_elevation() -> bool:
@@ -711,9 +865,28 @@ def request_uac_elevation() -> bool:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="sanizer",
+        description="BT-Sanitizer Pro — Wissenschaftliches Windows-Bluetooth-Diagnose-, Auto-Fix- & Hardening-Tool",
+    )
+    parser.add_argument("--tray", action="store_true", help="Minimiert im System-Tray starten")
+    parser.add_argument("--auto-optimize", action="store_true", help="Fuehrt SAFE_AUTO beim Start aus")
+    parser.add_argument("--uninstall-cleanup", action="store_true", help="Entfernt Task \\\\SanizerAutoGuard und App-Logs/Config")
+    parser.add_argument("--remove-backups", action="store_true", help="Loescht zusammen mit --uninstall-cleanup auch Backups")
+    args = parser.parse_args()
+
+    if args.uninstall_cleanup:
+        print(run_uninstall_cleanup(remove_backups=args.remove_backups))
+        return 0
+
+    mutex_handle = acquire_single_instance_mutex()
+    if mutex_handle is None:
+        return 0
+
     app = QApplication(sys.argv)
     app.setApplicationName("BT-Sanitizer Pro")
-    app.setOrganizationName("BT-Sanitizer Systems")
+    app.setOrganizationName("Tiktakticus")
+    app.setQuitOnLastWindowClosed(False)
 
     if sys.platform == "win32" and not is_user_admin():
         choice = QMessageBox.question(
@@ -721,15 +894,15 @@ def main() -> int:
             "Administratorrechte erforderlich (UAC)",
             "BT-Sanitizer Pro benötigt Administratorrechte für SetupAPI/PnP-Entfernungen, "
             "ComDB-Freigaben und Dienst-Neustarts.\\n\\n"
-            "Möchten Sie jetzt mit UAC-Elevation neu starten?\\n"
-            "(Bei 'Nein' startet das Tool im geschützten Read-Only-/Dry-Run-Modus.)",
+            "Möchten Sie jetzt mit UAC-Elevation neu starten?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if choice == QMessageBox.StandardButton.Yes and request_uac_elevation():
             return 0
 
-    window = MainWindow()
-    window.show()
+    window = MainWindow(start_in_tray=args.tray, auto_optimize=args.auto_optimize)
+    if not args.tray:
+        window.show()
     return app.exec()
 
 
@@ -739,7 +912,7 @@ if __name__ == "__main__":
 
 export const UAC_MANIFEST_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="BTSanitizerPro" type="win32"/>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="Tiktakticus.BTSanitizerPro" type="win32"/>
   <description>BT-Sanitizer Pro - Wissenschaftliches Windows-Bluetooth-Diagnose- und Bereinigungstool</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -748,6 +921,12 @@ export const UAC_MANIFEST_XML = `<?xml version="1.0" encoding="UTF-8" standalone
       </requestedPrivileges>
     </security>
   </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
 </assembly>
 `;
 
