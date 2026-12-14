@@ -1,11 +1,21 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
+import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  CheckCircle2,
+  Download,
+  FileCode2,
   Headphones,
   RefreshCw,
   ShieldCheck,
+  Terminal,
   Usb,
 } from 'lucide-react';
+import { evaluateBluetoothSecurity } from '../engine/bluetoothLogic';
 import { HealthReport, SystemState } from '../engine/types';
 import { HealthGauge } from './HealthGauge';
 
@@ -14,11 +24,16 @@ interface DashboardViewProps {
   health: HealthReport;
   dryRun: boolean;
   isScanning: boolean;
+  isElectronWindows: boolean;
+  disableHandsFreeConflict: boolean;
   onToggleDryRun: (next: boolean) => void;
+  onToggleHandsFreeConflict: (next: boolean) => void;
   onRunDeepScan: () => void;
   onRunRecommendedCleanup: () => void;
   onRunPreset: (preset: 'pairing_loop' | 'audio_fix' | 'com_ports') => void;
-  onNavigate: (tab: 'devices' | 'com_wizard' | 'stack' | 'forensics') => void;
+  onDownloadRepairScript: () => void;
+  onExportAuditReport: (format: 'markdown' | 'json' | 'csv') => void;
+  onNavigate: (tab: 'devices' | 'com_wizard' | 'stack' | 'security' | 'forensics') => void;
 }
 
 export function DashboardView({
@@ -26,12 +41,19 @@ export function DashboardView({
   health,
   dryRun,
   isScanning,
+  isElectronWindows,
+  disableHandsFreeConflict,
   onToggleDryRun,
+  onToggleHandsFreeConflict,
   onRunDeepScan,
   onRunRecommendedCleanup,
   onRunPreset,
+  onDownloadRepairScript,
+  onExportAuditReport,
   onNavigate,
 }: DashboardViewProps) {
+  const [confirmCleanupOpen, setConfirmCleanupOpen] = useState(false);
+
   const activeCount = state.devices.filter(
     (d) => d.status === 'active' || d.status === 'protected_hid'
   ).length;
@@ -45,6 +67,8 @@ export function DashboardView({
     state.eventLogs.filter((e) => e.level === 'Fehler').length;
   const protectedHidCount = state.devices.filter((d) => d.isActiveInputDevice).length;
   const pairingLoopCount = state.devices.filter((d) => d.hasPairingLoopArtifact).length;
+
+  const secAudit = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs);
 
   const kpis = [
     {
@@ -81,18 +105,26 @@ export function DashboardView({
     },
     {
       id: 'errors',
-      label: 'Gerätefehler / Event-Logs',
+      label: 'Gerätefehler / Security',
       value: errorAndEventsCount,
-      sub: 'Problemcodes & System-Fehler',
+      sub: `Security Score: ${secAudit.score}/100`,
       tone: errorAndEventsCount > 0 ? 'text-[#F87171]' : 'text-[#4ADE80]',
-      target: 'com_wizard' as const,
+      target: 'security' as const,
     },
   ];
+
+  const handlePrimaryRepairClick = () => {
+    if (dryRun) {
+      onRunRecommendedCleanup();
+      return;
+    }
+    setConfirmCleanupOpen(true);
+  };
 
   return (
     <div className="space-y-6">
       {/* Edge-Case / System Safeguard Warnings */}
-      {(!state.hasBluetoothAdapter || !state.isElevatedAdmin) && (
+      {(!state.hasBluetoothAdapter || (!state.isElevatedAdmin && !dryRun)) && (
         <div
           role="alert"
           className="bg-[#231519] border border-[#4D242E] rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -108,7 +140,7 @@ export function DashboardView({
               <p className="text-xs text-[#D1A3AE] mt-1">
                 {!state.hasBluetoothAdapter
                   ? 'SetupAPI meldet keinen aktiven Bluetooth-Adapter. Prüfen Sie BIOS/UEFI, Hardware-Schalter oder führen Sie im Gerätefehler-Assistent einen Hardware-Rescan aus.'
-                  : 'Schreibende Bereinigungen erfordern Administratorrechte. Aktivieren Sie den Dry-Run-Modus zur gefahrlosen Simulation oder starten Sie mit UAC-Elevation neu.'}
+                  : 'Schreibende Bereinigungen erfordern Administratorrechte. Aktivieren Sie den Dry-Run-Modus zur gefahrlosen Simulation oder starten Sie als Administrator.'}
               </p>
             </div>
           </div>
@@ -124,7 +156,7 @@ export function DashboardView({
         <div className="xl:col-span-4 bg-[#111723] border border-[#1E283B] rounded-lg p-5 flex flex-col justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-[#E6ECF5]">
-              Steuerung & Sicherheits-Layer
+              Steuerung &amp; Sicherheits-Layer
             </h2>
             <p className="text-xs text-[#8B9BB6] mt-1 leading-relaxed">
               Vor jeder Schreibaktion werden automatisch Registry-Exporte (.reg), ein JSON-Snapshot und ein Systemwiederherstellungspunkt erstellt.
@@ -142,7 +174,9 @@ export function DashboardView({
                 <span className="text-[11px] text-[#7C8CA8]">
                   {dryRun
                     ? 'Aktiv — keine Änderungen am System'
-                    : 'Aus — Live-Bereinigung mit Auto-Backup'}
+                    : isElectronWindows
+                      ? 'Aus — Echte Windows-Reparatur mit Auto-Backup'
+                      : 'Aus — Live-Workbench mit Auto-Backup'}
                 </span>
               </div>
               <button
@@ -171,16 +205,14 @@ export function DashboardView({
               <span aria-hidden="true">·</span>
               <span>HID-Schutz: {protectedHidCount} gesperrt</span>
               <span aria-hidden="true">·</span>
-              <span>
-                Computerschutz: {state.systemRestoreEnabled ? 'Aktiv' : 'Deaktiviert (Fallback)'}
-              </span>
+              <span>Security: {secAudit.score}/100</span>
             </div>
           </div>
 
-          <div className="space-y-2.5">
+          <div className="space-y-2">
             <button
               type="button"
-              onClick={onRunRecommendedCleanup}
+              onClick={handlePrimaryRepairClick}
               disabled={!state.hasBluetoothAdapter || isScanning}
               className="w-full py-2.5 px-4 bg-[#2B7FFF] hover:bg-[#3A8BFF] disabled:opacity-45 text-white text-xs font-semibold rounded-md transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
             >
@@ -188,25 +220,122 @@ export function DashboardView({
               <span>
                 {dryRun
                   ? 'Empfohlene Tiefenbereinigung simulieren'
-                  : 'Empfohlene Tiefenbereinigung ausführen'}
+                  : 'Alle empfohlenen Fehler jetzt reparieren'}
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={onRunDeepScan}
-              disabled={isScanning}
-              className="w-full py-2 px-4 bg-[#161E2E] hover:bg-[#1E2940] border border-[#26334B] text-[#DCE4F2] text-xs font-medium rounded-md transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 shrink-0 ${isScanning ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{isScanning ? 'Tiefenanalyse läuft...' : 'Tiefenanalyse starten'}</span>
-            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={onRunDeepScan}
+                disabled={isScanning}
+                className="py-2 px-3 bg-[#161E2E] hover:bg-[#1E2940] border border-[#26334B] text-[#DCE4F2] text-xs font-medium rounded-md transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 shrink-0 ${isScanning ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{isScanning ? 'Scan läuft...' : 'Tiefenanalyse'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onDownloadRepairScript}
+                className="py-2 px-3 bg-[#161E2E] hover:bg-[#1E2940] border border-[#26334B] text-[#93C5FD] text-xs font-medium rounded-md transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+              >
+                <FileCode2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Repair-Skript (.ps1)</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
+
+      {/* Live Before-After Verification Diff Card (Module 7) */}
+      {state.lastVerificationDiff && (
+        <section
+          aria-label="Vorher-Nachher-Verifikation"
+          data-testid="verification-diff-card"
+          className="bg-[#0E1E17] border border-[#1E4735] rounded-lg p-4 space-y-3"
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#4ADE80]">
+              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>
+                Vorher-Nachher-Verifikation: {state.lastVerificationDiff.reason}
+              </span>
+            </div>
+            <span className="font-mono text-[11px] text-[#8FC7AB] tabular-nums">
+              {state.lastVerificationDiff.timestamp} · Backup: ./{state.lastVerificationDiff.backupFolder}/
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs font-mono tabular-nums">
+            <div className="bg-[#0B1712] border border-[#1B3D2D] rounded p-2.5">
+              <div className="text-[11px] text-[#8FC7AB]">Health Index</div>
+              <div className="text-sm font-bold text-white mt-0.5">
+                {state.lastVerificationDiff.beforeHealthScore} → {state.lastVerificationDiff.afterHealthScore}
+              </div>
+            </div>
+            <div className="bg-[#0B1712] border border-[#1B3D2D] rounded p-2.5">
+              <div className="text-[11px] text-[#8FC7AB]">Security Score</div>
+              <div className="text-sm font-bold text-white mt-0.5">
+                {state.lastVerificationDiff.beforeSecurityScore} → {state.lastVerificationDiff.afterSecurityScore}
+              </div>
+            </div>
+            <div className="bg-[#0B1712] border border-[#1B3D2D] rounded p-2.5">
+              <div className="text-[11px] text-[#8FC7AB]">Entfernte Ghosts</div>
+              <div className="text-sm font-bold text-white mt-0.5">
+                {state.lastVerificationDiff.removedDevicesCount}
+              </div>
+            </div>
+            <div className="bg-[#0B1712] border border-[#1B3D2D] rounded p-2.5">
+              <div className="text-[11px] text-[#8FC7AB]">Freie COM-Ports</div>
+              <div className="text-sm font-bold text-white mt-0.5">
+                {state.lastVerificationDiff.freedComPortsCount}
+              </div>
+            </div>
+            <div className="bg-[#0B1712] border border-[#1B3D2D] rounded p-2.5">
+              <div className="text-[11px] text-[#8FC7AB]">Policies / Treiber</div>
+              <div className="text-sm font-bold text-white mt-0.5">
+                {state.lastVerificationDiff.hardenedPoliciesCount} / {state.lastVerificationDiff.removedDriversCount}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+            <span className="text-[#9FD6BA]">
+              Wissenschaftlichen Audit-Bericht für diese Verifikation exportieren:
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onExportAuditReport('markdown')}
+                className="px-2.5 py-1 text-[11px] bg-[#132B20] hover:bg-[#193B2C] border border-[#265640] text-[#D5F5E3] rounded inline-flex items-center gap-1"
+              >
+                <Download className="w-3 h-3" aria-hidden="true" />
+                Markdown (.md)
+              </button>
+              <button
+                type="button"
+                onClick={() => onExportAuditReport('json')}
+                className="px-2.5 py-1 text-[11px] bg-[#132B20] hover:bg-[#193B2C] border border-[#265640] text-[#D5F5E3] rounded inline-flex items-center gap-1"
+              >
+                <Download className="w-3 h-3" aria-hidden="true" />
+                JSON (.json)
+              </button>
+              <button
+                type="button"
+                onClick={() => onExportAuditReport('csv')}
+                className="px-2.5 py-1 text-[11px] bg-[#132B20] hover:bg-[#193B2C] border border-[#265640] text-[#D5F5E3] rounded inline-flex items-center gap-1"
+              >
+                <Download className="w-3 h-3" aria-hidden="true" />
+                CSV (.csv)
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 5 KPI Cards Row */}
       <section aria-label="Subsystem Kennzahlen">
@@ -233,7 +362,7 @@ export function DashboardView({
 
       {/* 3 Symptom-based Quick-Repair Presets */}
       <section aria-label="Symptom-basierte Schnell-Reparatur-Presets">
-        <div className="flex items-baseline justify-between mb-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
           <div>
             <h2 className="text-sm font-semibold text-[#E6ECF5]">
               Schnell-Reparatur-Presets (Symptom-basiert)
@@ -242,6 +371,15 @@ export function DashboardView({
               Deterministische Fach-Playbooks mit Vorher-Snapshot — respektieren den aktiven Dry-Run-Status.
             </p>
           </div>
+
+          <button
+            type="button"
+            onClick={onDownloadRepairScript}
+            className="text-xs text-[#60A5FA] hover:text-[#93C5FD] inline-flex items-center gap-1.5"
+          >
+            <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Komplettes 7-Module-Reparaturskript exportieren (.ps1)</span>
+          </button>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -275,14 +413,23 @@ export function DashboardView({
             <div>
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-[#E6ECF5]">
-                  Audio-Aussetzer & Doppel-Profile bereinigen
+                  Audio-Aussetzer &amp; Doppel-Profile bereinigen
                 </h3>
                 <Headphones className="w-4 h-4 text-[#60A5FA] shrink-0" aria-hidden="true" />
               </div>
               <p className="text-xs text-[#8B9BB6] mt-2 leading-relaxed">
                 Löscht verwaiste Bluetooth-Audio-Endpunkte (Status: Not Present) in MMDevices und startet BTAGService + bthserv zur Wiederherstellung von A2DP-Stereo neu.
               </p>
-              <p className="text-[11px] font-mono tabular-nums text-[#7C8CA8] mt-3">
+              <label className="mt-3 flex items-center gap-2 text-[11px] text-[#CBD5E7] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={disableHandsFreeConflict}
+                  onChange={(e) => onToggleHandsFreeConflict(e.target.checked)}
+                  className="w-3.5 h-3.5 accent-[#2B7FFF]"
+                />
+                <span>Optional: HFP/SCO-Konflikt deaktivieren (SCOEnabled=0)</span>
+              </label>
+              <p className="text-[11px] font-mono tabular-nums text-[#7C8CA8] mt-2">
                 Verwaiste Audio-Endpunkte:{' '}
                 {state.devices.filter((d) => d.isOrphanAudioEndpoint).length} · Dienste: BTAGService, bthserv
               </p>
@@ -325,6 +472,54 @@ export function DashboardView({
           </div>
         </div>
       </section>
+
+      {/* Live Repair Confirmation Modal */}
+      {confirmCleanupOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-cleanup-title"
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+        >
+          <div className="bg-[#111723] border border-[#354461] rounded-lg max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <ShieldCheck className="w-5 h-5 text-[#60A5FA] shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <h3 id="confirm-cleanup-title" className="text-sm font-semibold text-white">
+                  Live-Reparatur mit Pflicht-Backup bestätigen
+                </h3>
+                <p className="text-xs text-[#9AA8BF] mt-1.5 leading-relaxed">
+                  Es werden{' '}
+                  <strong className="text-white">{ghostCount} Ghost-/Unplugged-Geräte</strong>,{' '}
+                  <strong className="text-white">{blockedComCount} verwaiste COM-Ports</strong> sowie
+                  inkonsistente Audio-/Pairing-Caches bereinigt. Vorab wird automatisch ein{' '}
+                  <span className="font-mono text-[#CBD5E7]">.reg</span>- &amp; JSON-Snapshot angelegt. Aktive BT-Eingabegeräte ({protectedHidCount}) bleiben geschützt.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmCleanupOpen(false)}
+                className="px-3.5 py-1.5 text-xs font-medium bg-[#161E2E] hover:bg-[#1E2A42] border border-[#26334B] text-[#DCE4F2] rounded-md"
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmCleanupOpen(false);
+                  onRunRecommendedCleanup();
+                }}
+                className="px-3.5 py-1.5 text-xs font-semibold bg-[#2B7FFF] hover:bg-[#3A8BFF] text-white rounded-md"
+              >
+                Jetzt mit Backup reparieren
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

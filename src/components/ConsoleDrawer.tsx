@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 import { ChevronDown, ChevronUp, Copy, Terminal, Trash2 } from 'lucide-react';
 import { ConsoleLogEntry } from '../engine/types';
 
@@ -29,41 +33,42 @@ export function ConsoleDrawer({
       aria-label="Echtzeit-Konsolen-Protokoll"
       className="border-t border-[#1E283B] bg-[#0D121C] shrink-0"
     >
-      <div className="h-10 px-4 flex items-center justify-between gap-4">
+      <div className="min-h-10 py-1.5 px-3 sm:px-4 flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={onToggle}
           aria-expanded={isOpen}
-          className="flex items-center gap-2 text-xs font-medium text-[#CBD5E7] hover:text-white transition-colors whitespace-nowrap"
+          className="flex items-center gap-2 min-w-0 text-xs font-medium text-[#CBD5E7] hover:text-white transition-colors"
         >
-          <Terminal className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-          <span>Echtzeit-Konsolen-Drawer</span>
-          <span className="text-[#7C8CA8] font-mono tabular-nums">
+          <Terminal className="w-3.5 h-3.5 text-[#60A5FA] shrink-0" aria-hidden="true" />
+          <span className="truncate">Echtzeit-Konsolen-Drawer</span>
+          <span className="text-[#7C8CA8] font-mono tabular-nums whitespace-nowrap shrink-0">
             · {logs.length} Einträge
           </span>
           {isOpen ? (
-            <ChevronDown className="w-3.5 h-3.5 text-[#7C8CA8]" aria-hidden="true" />
+            <ChevronDown className="w-3.5 h-3.5 text-[#7C8CA8] shrink-0" aria-hidden="true" />
           ) : (
-            <ChevronUp className="w-3.5 h-3.5 text-[#7C8CA8]" aria-hidden="true" />
+            <ChevronUp className="w-3.5 h-3.5 text-[#7C8CA8] shrink-0" aria-hidden="true" />
           )}
         </button>
 
         {isOpen && (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={onCopyAll}
-              className="px-2.5 py-1 text-xs text-[#9AA8BF] hover:text-white bg-[#141C2B] hover:bg-[#1B263B] border border-[#243148] rounded transition-colors flex items-center gap-1.5 whitespace-nowrap"
+              className="px-2 py-1 text-xs text-[#9AA8BF] hover:text-white bg-[#141C2B] hover:bg-[#1B263B] border border-[#243148] rounded transition-colors flex items-center gap-1.5 whitespace-nowrap"
             >
-              <Copy className="w-3 h-3" aria-hidden="true" />
-              <span>Log kopieren</span>
+              <Copy className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">Log kopieren</span>
+              <span className="sm:hidden">Kopieren</span>
             </button>
             <button
               type="button"
               onClick={onClear}
-              className="px-2.5 py-1 text-xs text-[#9AA8BF] hover:text-white bg-[#141C2B] hover:bg-[#1B263B] border border-[#243148] rounded transition-colors flex items-center gap-1.5 whitespace-nowrap"
+              className="px-2 py-1 text-xs text-[#9AA8BF] hover:text-white bg-[#141C2B] hover:bg-[#1B263B] border border-[#243148] rounded transition-colors flex items-center gap-1.5 whitespace-nowrap"
             >
-              <Trash2 className="w-3 h-3" aria-hidden="true" />
+              <Trash2 className="w-3 h-3 shrink-0" aria-hidden="true" />
               <span>Leeren</span>
             </button>
           </div>

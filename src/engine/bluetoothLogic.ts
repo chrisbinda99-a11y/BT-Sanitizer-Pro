@@ -1,16 +1,60 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 import { getProblemCodeInfo } from './problemCodes';
 import {
   BackupRecord,
   BluetoothDevice,
+  BluetoothSecurityPolicy,
   CleanupOptions,
   CleanupResult,
   ConsoleLogEntry,
+  EventLogEntry,
   HealthBreakdownItem,
   HealthReport,
+  RepairVerificationDiff,
+  SecurityAuditResult,
+  SecurityCheckItem,
+  SecurityHardeningOptions,
   ServiceRunState,
   SystemState,
   TroubleshooterPlan,
 } from './types';
+
+const PNP_INSTANCE_ID_REGEX = /^[A-Za-z0-9\\&_\-{}.]+$/;
+const OEM_INF_REGEX = /^oem\d+\.inf$/i;
+
+/**
+ * Strictly validates a Windows PnP Instance ID before passing to pnputil or PowerShell.
+ */
+export function sanitizePnpInstanceId(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 260 ||
+    trimmed.includes('..') ||
+    !PNP_INSTANCE_ID_REGEX.test(trimmed)
+  ) {
+    throw new Error(`Ungültige oder unsichere PnP-Instance-ID: ${rawId}`);
+  }
+  return trimmed;
+}
+
+export function sanitizeOemInfName(rawInf: string): string {
+  const trimmed = rawInf.trim();
+  if (!OEM_INF_REGEX.test(trimmed)) {
+    throw new Error(`Ungültiger OEM-Treiberpaketname: ${rawInf}`);
+  }
+  return trimmed.toLowerCase();
+}
+
+export function sanitizeComPortNumber(port: number): number {
+  if (!Number.isInteger(port) || port < 3 || port > 256) {
+    throw new Error(`Ungültiger oder geschützter COM-Port: ${port}`);
+  }
+  return port;
+}
 
 function nowTimestamp(): string {
   const d = new Date();
@@ -480,14 +524,26 @@ export function executeCleanup(
     repairedCacheCount += state.registryAudits
       .filter((r) => r.id === 'reg-mmdevices')
       .reduce((acc, r) => acc + r.orphanedEntries, 0);
+    if (options.disableHandsFreeConflict) {
+      logs.push(
+        makeLog(
+          `${dryRun ? '[DRY-RUN] ' : ''}reg.exe add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\HandsFree" /v SCOEnabled /t REG_DWORD /d 0 /f`,
+          0,
+          logMode,
+          dryRun
+            ? 'Simuliert: Hands-Free-SCO-Profil (HFP) deaktiviert für störungsfreies A2DP-Stereo.'
+            : 'HFP/SCO-Konflikt deaktiviert (SCOEnabled=0) zur Stabilisierung von A2DP-Stereo.'
+        )
+      );
+    }
     logs.push(
       makeLog(
         `${dryRun ? '[DRY-RUN] ' : ''}sc.exe stop BTAGService && sc.exe stop bthserv && sc.exe start bthserv && sc.exe start BTAGService`,
         0,
         logMode,
         dryRun
-          ? 'Simuliert: MMDevices-Leichen entfernt & BTAGService + bthserv neu gestartet.'
-          : 'Verwaiste Bluetooth-Audio-Endpunkte entfernt & BTAGService + bthserv geordnet neu gestartet.'
+          ? 'Simuliert: MMDevices-Leichen entfernt & BTAGService + bthserv + Audiosrv neu gestartet.'
+          : 'Verwaiste Bluetooth-Audio-Endpunkte entfernt & BTAGService + bthserv + Audiosrv geordnet neu gestartet.'
       )
     );
   }
@@ -572,16 +628,47 @@ export function executeCleanup(
     return s;
   });
 
+  const beforeHealth = calculateHealthIndex(state).score;
+  const beforeSecurity = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs).score;
+
+  const candidateNext: SystemState = {
+    ...state,
+    devices: finalDevices,
+    comDbMask: nextMask,
+    comPorts: nextComPorts,
+    registryAudits: nextRegistryAudits,
+    services: nextServices,
+    securityPolicy: options.disableHandsFreeConflict
+      ? { ...state.securityPolicy, handsFreeScoDisabled: true }
+      : state.securityPolicy,
+    backups: [backup, ...state.backups],
+    consoleLogs: [...state.consoleLogs, ...logs],
+  };
+
+  const afterHealth = calculateHealthIndex(candidateNext).score;
+  const afterSecurity = evaluateBluetoothSecurity(
+    candidateNext.securityPolicy,
+    candidateNext.eventLogs
+  ).score;
+
+  const diff: RepairVerificationDiff = {
+    timestamp: nowTimestamp(),
+    reason,
+    beforeHealthScore: beforeHealth,
+    afterHealthScore: afterHealth,
+    beforeSecurityScore: beforeSecurity,
+    afterSecurityScore: afterSecurity,
+    removedDevicesCount: cleanableDevices.length,
+    freedComPortsCount: clearedPorts.length,
+    removedDriversCount: 0,
+    hardenedPoliciesCount: 0,
+    backupFolder: backup.folderName,
+  };
+
   return {
     nextState: {
-      ...state,
-      devices: finalDevices,
-      comDbMask: nextMask,
-      comPorts: nextComPorts,
-      registryAudits: nextRegistryAudits,
-      services: nextServices,
-      backups: [backup, ...state.backups],
-      consoleLogs: [...state.consoleLogs, ...logs],
+      ...candidateNext,
+      lastVerificationDiff: diff,
     },
     removedDevicesCount: cleanableDevices.length,
     freedComPortsCount: clearedPorts.length,
@@ -709,21 +796,41 @@ export function applyTroubleshooterFix(
     });
   }
 
+  const beforeHealth = calculateHealthIndex(state).score;
+  const securityScore = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs).score;
+  const candidateState: SystemState = {
+    ...state,
+    devices: nextDevices,
+    backups: [backup, ...state.backups],
+    consoleLogs: [
+      ...state.consoleLogs,
+      ...newLogs,
+      makeLog(
+        `CM_Get_DevNode_Status("${device.instanceId}")`,
+        0,
+        'LIVE',
+        `Verifikation bestanden: ${device.friendlyName} meldet ProblemCode 0 (DN_STARTED).`
+      ),
+    ],
+  };
+  const afterHealth = calculateHealthIndex(candidateState).score;
+
   return {
     nextState: {
-      ...state,
-      devices: nextDevices,
-      backups: [backup, ...state.backups],
-      consoleLogs: [
-        ...state.consoleLogs,
-        ...newLogs,
-        makeLog(
-          `CM_Get_DevNode_Status("${device.instanceId}")`,
-          0,
-          'LIVE',
-          `Verifikation bestanden: ${device.friendlyName} meldet ProblemCode 0 (DN_STARTED).`
-        ),
-      ],
+      ...candidateState,
+      lastVerificationDiff: {
+        timestamp: nowTimestamp(),
+        reason: `Fehler-Assistent: ${device.friendlyName} (Code ${device.problemCode})`,
+        beforeHealthScore: beforeHealth,
+        afterHealthScore: afterHealth,
+        beforeSecurityScore: securityScore,
+        afterSecurityScore: securityScore,
+        removedDevicesCount: plan.problemInfo.recommendedAction === 'remove_ghost' ? 1 : 0,
+        freedComPortsCount: 0,
+        removedDriversCount: 0,
+        hardenedPoliciesCount: 0,
+        backupFolder: backup.folderName,
+      },
     },
     success: true,
     message: `${device.friendlyName} erfolgreich geheilt und verifiziert (Code ${device.problemCode} → Code 0).`,
@@ -793,7 +900,9 @@ export function resetBluetoothStack(state: SystemState, dryRun: boolean): System
     return { ...state, consoleLogs: [...state.consoleLogs, ...logs] };
   }
 
-  return {
+  const beforeHealth = calculateHealthIndex(state).score;
+  const securityScore = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs).score;
+  const candidateNext: SystemState = {
     ...state,
     services: state.services.map((s) => ({
       ...s,
@@ -812,6 +921,24 @@ export function resetBluetoothStack(state: SystemState, dryRun: boolean): System
         : d
     ),
     consoleLogs: [...state.consoleLogs, ...logs],
+  };
+  const afterHealth = calculateHealthIndex(candidateNext).score;
+
+  return {
+    ...candidateNext,
+    lastVerificationDiff: {
+      timestamp: nowTimestamp(),
+      reason: 'Bluetooth-Stack-Neustart & Dienst-Wiederherstellung',
+      beforeHealthScore: beforeHealth,
+      afterHealthScore: afterHealth,
+      beforeSecurityScore: securityScore,
+      afterSecurityScore: securityScore,
+      removedDevicesCount: 0,
+      freedComPortsCount: 0,
+      removedDriversCount: 0,
+      hardenedPoliciesCount: 0,
+      backupFolder: state.backups[0]?.folderName ?? 'backups/stack-reset',
+    },
   };
 }
 
@@ -847,9 +974,352 @@ export function removeDriverPackage(
     return { ...state, consoleLogs: [...state.consoleLogs, log] };
   }
 
+  const healthScore = calculateHealthIndex(state).score;
+  const securityScore = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs).score;
+
   return {
     ...state,
     driverPackages: state.driverPackages.filter((p) => p.publishedName !== publishedName),
     consoleLogs: [...state.consoleLogs, log],
+    lastVerificationDiff: {
+      timestamp: nowTimestamp(),
+      reason: `DriverStore-Hygiene (${publishedName})`,
+      beforeHealthScore: healthScore,
+      afterHealthScore: healthScore,
+      beforeSecurityScore: securityScore,
+      afterSecurityScore: securityScore,
+      removedDevicesCount: 0,
+      freedComPortsCount: 0,
+      removedDriversCount: 1,
+      hardenedPoliciesCount: 0,
+      backupFolder: state.backups[0]?.folderName ?? 'backups/driver-hygiene',
+    },
   };
 }
+
+/**
+ * Module 6: Evaluates Windows Bluetooth security policies against NIST SP 800-121 Rev. 2,
+ * Anti-KNOB (CVE-2019-9506), BlueToolkit, and Microsoft BTVS best practices.
+ */
+export function evaluateBluetoothSecurity(
+  policy: BluetoothSecurityPolicy,
+  eventLogs: EventLogEntry[]
+): SecurityAuditResult {
+  const knobBlockedCount = eventLogs.filter(
+    (e) => e.source === 'BTHUSB' && e.eventId === 49
+  ).length;
+
+  const checks: SecurityCheckItem[] = [
+    {
+      id: 'knob-enforce',
+      title: 'Anti-KNOB Kryptografie-Zwang (EnableMinimumEncryptionKeySize)',
+      standard: 'NIST SP 800-121 Rev. 2 / CVE-2019-9506',
+      passed: policy.enableMinimumEncryptionKeySize,
+      severity: 'critical',
+      currentValue: policy.enableMinimumEncryptionKeySize ? '1 (Aktiv)' : '0 / Nicht gesetzt',
+      targetValue: '1 (Aktiviert)',
+      explanation:
+        'Erzwingt eine Mindest-Schlüssellänge auf dem Bluetooth-Host-Controller und blockiert Entropie-Downgrade-Angriffe.',
+    },
+    {
+      id: 'knob-keysize',
+      title: 'Minimale Verschlüsselungs-Schlüssellänge (MinimumEncryptionKeySize)',
+      standard: 'NIST SP 800-121 Rev. 2 (128-Bit = 16 Bytes)',
+      passed: policy.enableMinimumEncryptionKeySize && policy.minimumEncryptionKeySize >= 16,
+      severity: policy.minimumEncryptionKeySize === 7 ? 'warning' : 'critical',
+      currentValue:
+        policy.minimumEncryptionKeySize === 16
+          ? '16 Bytes (128-Bit NIST)'
+          : policy.minimumEncryptionKeySize === 7
+            ? '7 Bytes (56-Bit Kompatibilität)'
+            : 'Nicht erzwungen',
+      targetValue: '16 Bytes (128-Bit)',
+      explanation:
+        '16 Bytes (128-Bit) entspricht NIST SP 800-121 Rev. 2; 7 Bytes (56-Bit) dient als Fallback für ältere Legacy-Peripherie.',
+    },
+    {
+      id: 'discoverable',
+      title: 'Sichtbarkeits-Schutz (AllowDiscoverableMode)',
+      standard: 'BlueToolkit / CIS Windows Benchmark',
+      passed: !policy.allowDiscoverableMode,
+      severity: 'warning',
+      currentValue: policy.allowDiscoverableMode ? '1 (Sichtbar erlaubt)' : '0 (Deaktiviert)',
+      targetValue: '0 (Nur bei Bedarf)',
+      explanation:
+        'Verhindert dauerhafte Sichtbarkeit des Adapters gegenüber unbekannten Bluetooth-Scannern im Umfeld.',
+    },
+    {
+      id: 'advertising',
+      title: 'BLE-Advertising-Härtung (AllowAdvertising)',
+      standard: 'Microsoft BTVS / Radio Surface Reduction',
+      passed: !policy.allowAdvertising,
+      severity: 'warning',
+      currentValue: policy.allowAdvertising ? '1 (Erlaubt)' : '0 (Blockiert)',
+      targetValue: '0 (Deaktiviert)',
+      explanation:
+        'Reduziert die passive BLE-Angriffsfläche gegen Tracking und unautorisierte Beacon-Probes.',
+    },
+    {
+      id: 'prepairing',
+      title: 'Swift-Pair- & Prepairing-Schutz (AllowPrepairing & Proximal)',
+      standard: 'Windows Hardware Security Baseline',
+      passed: !policy.allowPrepairing && !policy.allowPromptedProximalConnections,
+      severity: 'warning',
+      currentValue:
+        policy.allowPrepairing || policy.allowPromptedProximalConnections
+          ? 'Aktiv (Angriffsfläche)'
+          : '0 / 0 (Gehärtet)',
+      targetValue: '0 / 0 (Deaktiviert)',
+      explanation:
+        'Blockiert unbeaufsichtigte Swift-Pair-Dialoge und vorab autorisierte Kopplungsanfragen in öffentlichen Umgebungen.',
+    },
+  ];
+
+  let score = 0;
+  if (policy.enableMinimumEncryptionKeySize) score += 25;
+  if (policy.enableMinimumEncryptionKeySize && policy.minimumEncryptionKeySize >= 16) {
+    score += 30;
+  } else if (policy.enableMinimumEncryptionKeySize && policy.minimumEncryptionKeySize >= 7) {
+    score += 18;
+  }
+  if (!policy.allowDiscoverableMode) score += 15;
+  if (!policy.allowAdvertising) score += 15;
+  if (!policy.allowPrepairing) score += 8;
+  if (!policy.allowPromptedProximalConnections) score += 7;
+
+  let grade: SecurityAuditResult['grade'] = 'Kritisch';
+  if (score >= 90) grade = 'Gehärtet';
+  else if (score >= 65) grade = 'Solide';
+  else if (score >= 35) grade = 'Angreifbar';
+
+  return {
+    score,
+    grade,
+    knobBlockedCount,
+    checks,
+  };
+}
+
+export function applySecurityHardening(
+  state: SystemState,
+  options: SecurityHardeningOptions
+): { nextState: SystemState; message: string } {
+  const { dryRun } = options;
+  const policyKey = 'HKLM\\SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth';
+  const mode: ConsoleLogEntry['mode'] = dryRun ? 'DRY-RUN' : 'LIVE';
+
+  const commands = [
+    `reg.exe add "${policyKey}" /v EnableMinimumEncryptionKeySize /t REG_DWORD /d 1 /f`,
+    `reg.exe add "${policyKey}" /v MinimumEncryptionKeySize /t REG_DWORD /d ${options.keySize} /f`,
+    `reg.exe add "${policyKey}" /v AllowDiscoverableMode /t REG_DWORD /d ${options.disableDiscoverable ? 0 : 1} /f`,
+    `reg.exe add "${policyKey}" /v AllowAdvertising /t REG_DWORD /d ${options.disableAdvertising ? 0 : 1} /f`,
+    `reg.exe add "${policyKey}" /v AllowPrepairing /t REG_DWORD /d ${options.disablePrepairing ? 0 : 1} /f`,
+    `reg.exe add "${policyKey}" /v AllowPromptedProximalConnections /t REG_DWORD /d ${options.disableProximal ? 0 : 1} /f`,
+  ];
+
+  const backup = createBackupSnapshot(state, 'NIST / Anti-KNOB Security-Hardening', dryRun);
+  const logs = commands.map((cmd) =>
+    makeLog(
+      `${dryRun ? '[DRY-RUN] ' : ''}${cmd}`,
+      0,
+      mode,
+      dryRun ? 'Simuliert: Bluetooth-Sicherheits-Policy' : 'Policy erfolgreich in Registry geschrieben.'
+    )
+  );
+
+  if (dryRun) {
+    return {
+      nextState: {
+        ...state,
+        consoleLogs: [...state.consoleLogs, ...logs],
+      },
+      message: `Dry-Run: NIST/Anti-KNOB-Härtung (${options.keySize * 8}-Bit) erfolgreich simuliert.`,
+    };
+  }
+
+  const beforeHealth = calculateHealthIndex(state).score;
+  const beforeSecurity = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs).score;
+
+  const nextPolicy: BluetoothSecurityPolicy = {
+    ...state.securityPolicy,
+    enableMinimumEncryptionKeySize: true,
+    minimumEncryptionKeySize: options.keySize,
+    allowDiscoverableMode: !options.disableDiscoverable,
+    allowAdvertising: !options.disableAdvertising,
+    allowPrepairing: !options.disablePrepairing,
+    allowPromptedProximalConnections: !options.disableProximal,
+  };
+  const afterSecurity = evaluateBluetoothSecurity(nextPolicy, state.eventLogs).score;
+
+  const diff: RepairVerificationDiff = {
+    timestamp: nowTimestamp(),
+    reason: `Security-Hardening (${options.keySize === 16 ? '128-Bit NIST' : '56-Bit Kompatibilität'})`,
+    beforeHealthScore: beforeHealth,
+    afterHealthScore: beforeHealth,
+    beforeSecurityScore: beforeSecurity,
+    afterSecurityScore: afterSecurity,
+    removedDevicesCount: 0,
+    freedComPortsCount: 0,
+    removedDriversCount: 0,
+    hardenedPoliciesCount: 6,
+    backupFolder: backup.folderName,
+  };
+
+  return {
+    nextState: {
+      ...state,
+      securityPolicy: nextPolicy,
+      backups: [backup, ...state.backups],
+      consoleLogs: [...state.consoleLogs, ...logs],
+      lastVerificationDiff: diff,
+    },
+    message: `Security-Hardening angewendet (${options.keySize * 8}-Bit, Security Score ${beforeSecurity} → ${afterSecurity}).`,
+  };
+}
+
+export function rollbackSecurityHardening(
+  state: SystemState,
+  dryRun: boolean
+): { nextState: SystemState; message: string } {
+  const policyKey = 'HKLM\\SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth';
+  const mode: ConsoleLogEntry['mode'] = dryRun ? 'DRY-RUN' : 'LIVE';
+  const keys = [
+    'EnableMinimumEncryptionKeySize',
+    'MinimumEncryptionKeySize',
+    'AllowDiscoverableMode',
+    'AllowAdvertising',
+    'AllowPrepairing',
+    'AllowPromptedProximalConnections',
+  ];
+
+  const backup = createBackupSnapshot(state, 'Security-Policy-Rollback auf Windows-Standard', dryRun);
+  const logs = keys.map((k) =>
+    makeLog(
+      `${dryRun ? '[DRY-RUN] ' : ''}reg.exe delete "${policyKey}" /v ${k} /f`,
+      0,
+      mode,
+      dryRun
+        ? `Simuliert: Rollback für ${k}`
+        : `Auf Windows-Standard zurückgesetzt: ${k}`
+    )
+  );
+
+  if (dryRun) {
+    return {
+      nextState: {
+        ...state,
+        consoleLogs: [...state.consoleLogs, ...logs],
+      },
+      message: 'Dry-Run: 1-Klick-Rollback auf Windows-Standard simuliert.',
+    };
+  }
+
+  const healthScore = calculateHealthIndex(state).score;
+  const beforeSecurity = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs).score;
+  const nextPolicy: BluetoothSecurityPolicy = {
+    ...state.securityPolicy,
+    enableMinimumEncryptionKeySize: false,
+    minimumEncryptionKeySize: 0,
+    allowDiscoverableMode: true,
+    allowAdvertising: true,
+    allowPrepairing: true,
+    allowPromptedProximalConnections: true,
+  };
+  const afterSecurity = evaluateBluetoothSecurity(nextPolicy, state.eventLogs).score;
+
+  return {
+    nextState: {
+      ...state,
+      securityPolicy: nextPolicy,
+      backups: [backup, ...state.backups],
+      consoleLogs: [...state.consoleLogs, ...logs],
+      lastVerificationDiff: {
+        timestamp: nowTimestamp(),
+        reason: '1-Klick-Rollback der Security-Policies',
+        beforeHealthScore: healthScore,
+        afterHealthScore: healthScore,
+        beforeSecurityScore: beforeSecurity,
+        afterSecurityScore: afterSecurity,
+        removedDevicesCount: 0,
+        freedComPortsCount: 0,
+        removedDriversCount: 0,
+        hardenedPoliciesCount: 0,
+        backupFolder: backup.folderName,
+      },
+    },
+    message: 'Security-Policies per 1-Klick-Rollback auf Windows-Standard zurückgesetzt.',
+  };
+}
+
+export function exportAuditReport(
+  state: SystemState,
+  format: 'markdown' | 'json' | 'csv'
+): string {
+  const health = calculateHealthIndex(state);
+  const sec = evaluateBluetoothSecurity(state.securityPolicy, state.eventLogs);
+
+  if (format === 'json') {
+    return JSON.stringify(
+      {
+        tool: 'BT-Sanitizer Pro',
+        version: '1.0.0',
+        copyright: '© 2026 Tiktakticus',
+        exportedAt: nowTimestamp(),
+        health,
+        security: sec,
+        lastVerificationDiff: state.lastVerificationDiff,
+        devices: state.devices,
+        comPorts: state.comPorts.filter((c) => c.isReservedInComDb || c.isOrphanedBlocked),
+        driverPackages: state.driverPackages,
+        eventLogs: state.eventLogs,
+      },
+      null,
+      2
+    );
+  }
+
+  if (format === 'csv') {
+    const header = 'Typ,Name,Instanz_oder_Port,Status,Problemcode,Hinweis';
+    const rows = state.devices.map((d) =>
+      [
+        d.deviceClass,
+        `"${d.friendlyName.replace(/"/g, '""')}"`,
+        `"${d.instanceId.replace(/"/g, '""')}"`,
+        d.status,
+        d.problemCode,
+        `"${d.notes.replace(/"/g, '""')}"`,
+      ].join(',')
+    );
+    return [header, ...rows].join('\n');
+  }
+
+  const diffLines = state.lastVerificationDiff
+    ? [
+        `## Vorher-Nachher-Verifikation (${state.lastVerificationDiff.timestamp})`,
+        `- Auslöser: ${state.lastVerificationDiff.reason}`,
+        `- Health Index: ${state.lastVerificationDiff.beforeHealthScore} → **${state.lastVerificationDiff.afterHealthScore}**`,
+        `- Security Score: ${state.lastVerificationDiff.beforeSecurityScore} → **${state.lastVerificationDiff.afterSecurityScore}**`,
+        `- Entfernte Ghost-Instanzen: ${state.lastVerificationDiff.removedDevicesCount}`,
+        `- Freigegebene COM-Ports: ${state.lastVerificationDiff.freedComPortsCount}`,
+        `- Backup-Ordner: \`${state.lastVerificationDiff.backupFolder}\``,
+        '',
+      ]
+    : [];
+
+  return [
+    '# BT-Sanitizer Pro — Wissenschaftlicher Audit-Bericht',
+    '© 2026 Tiktakticus · https://github.com/chrisbinda99-a11y/bt-sanitizer-pro',
+    '',
+    `- Exportiert: ${nowTimestamp()}`,
+    `- Bluetooth Health Index: **${health.score} / 100** (${health.grade})`,
+    `- Security Score (NIST SP 800-121 / Anti-KNOB): **${sec.score} / 100** (${sec.grade})`,
+    `- BTHUSB Event-ID 49 (KNOB-Indikator): ${sec.knobBlockedCount}`,
+    '',
+    ...diffLines,
+    '## Ausgeführte Konsolenbefehle',
+    ...state.consoleLogs.map(
+      (l) => `- \`[${l.timestamp}] [${l.mode}] RC=${l.returnCode}\` \`${l.command}\` — ${l.output}`
+    ),
+  ].join('\n');
+}
+

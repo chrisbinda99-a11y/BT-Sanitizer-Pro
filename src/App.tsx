@@ -1,13 +1,21 @@
-import { useMemo, useState } from 'react';
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Bluetooth,
   Code2,
   Cpu,
+  Download,
   FileSearch,
+  FolderOpen,
   Layers,
   Menu,
+  Monitor,
   RefreshCw,
+  Shield,
   ShieldCheck,
   Wrench,
   X,
@@ -18,24 +26,39 @@ import { DashboardView } from './components/DashboardView';
 import { DevicesManagerView } from './components/DevicesManagerView';
 import { ForensicsBackupsView } from './components/ForensicsBackupsView';
 import { PythonSourceView } from './components/PythonSourceView';
+import { SecurityHardeningView } from './components/SecurityHardeningView';
 import { StackHygieneView } from './components/StackHygieneView';
 import {
+  applySecurityHardening,
   applyTroubleshooterFix,
+  buildTroubleshooterPlan,
   calculateHealthIndex,
+  canCleanDevice,
   createBackupSnapshot,
   executeCleanup,
+  exportAuditReport,
   removeDriverPackage,
   resetBluetoothStack,
+  rollbackSecurityHardening,
   toggleServiceAction,
 } from './engine/bluetoothLogic';
 import { createScenarioState } from './engine/seedData';
-import { DiagnosticScenarioId, SystemState } from './engine/types';
+import {
+  DiagnosticScenarioId,
+  ElectronEnvironment,
+  ElectronRepairAction,
+  SecurityHardeningOptions,
+  SystemState,
+} from './engine/types';
+import { triggerTextDownload } from './pythonSuite';
+import { generateRepairPowerShellScript } from './utils/repairScriptGenerator';
 
 type NavTab =
   | 'dashboard'
   | 'devices'
   | 'com_wizard'
   | 'stack'
+  | 'security'
   | 'forensics'
   | 'python_suite';
 
@@ -70,6 +93,12 @@ const NAV_ITEMS: {
     icon: Layers,
   },
   {
+    id: 'security',
+    label: 'Security-Hardening',
+    breadcrumb: 'NIST SP 800-121 & Anti-KNOB Härtung',
+    icon: Shield,
+  },
+  {
     id: 'forensics',
     label: 'Forensik & Backups',
     breadcrumb: 'Registry-Audit, Event-Log & Backups',
@@ -90,14 +119,42 @@ export default function App() {
     createScenarioState('default_issues')
   );
   const [dryRun, setDryRun] = useState<boolean>(true);
+  const [disableHandsFreeConflict, setDisableHandsFreeConflict] = useState<boolean>(false);
   const [unlockedWhitelistIds, setUnlockedWhitelistIds] = useState<string[]>([]);
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [consoleOpen, setConsoleOpen] = useState<boolean>(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
+  const [electronEnv, setElectronEnv] = useState<ElectronEnvironment | null>(null);
   const [notice, setNotice] = useState<{
     tone: 'info' | 'success' | 'warn';
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    const bridge = window.btSanitizerElectron;
+    if (!bridge) return;
+    let cancelled = false;
+    void bridge
+      .getEnvironment()
+      .then((env) => {
+        if (cancelled) return;
+        setElectronEnv(env);
+        if (env.isWindows) {
+          setSystemState((prev) => ({
+            ...prev,
+            isElevatedAdmin: env.isAdmin,
+          }));
+        }
+      })
+      .catch(() => {
+        // Fallback cleanly to browser mode
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const isElectronWindows = Boolean(electronEnv?.isElectron && electronEnv?.isWindows);
 
   const healthReport = useMemo(
     () => calculateHealthIndex(systemState),
@@ -111,6 +168,44 @@ export default function App() {
     setNotice({ tone, text });
   };
 
+  const dispatchElectronRepair = async (
+    reason: string,
+    actions: ElectronRepairAction[],
+    isDryRun: boolean
+  ) => {
+    const bridge = window.btSanitizerElectron;
+    if (!bridge || !isElectronWindows || actions.length === 0) return;
+    try {
+      const response = await bridge.runRepair({
+        reason,
+        dryRun: isDryRun,
+        actions,
+      });
+      if (response.logs && response.logs.length > 0) {
+        setSystemState((prev) => ({
+          ...prev,
+          consoleLogs: [
+            ...prev.consoleLogs,
+            ...response.logs.map((entry, idx) => ({
+              id: `win-ipc-${Date.now()}-${idx}`,
+              timestamp: entry.timestamp,
+              command: entry.command,
+              returnCode: entry.returnCode,
+              mode: entry.mode,
+              output: entry.output,
+            })),
+          ],
+        }));
+      }
+      if (!response.success) {
+        showNotice('warn', response.summary);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unbekannter IPC-Fehler';
+      showNotice('warn', `Electron-Reparatur-Bridge meldete Fehler: ${msg}`);
+    }
+  };
+
   const handleScenarioChange = (nextScenario: DiagnosticScenarioId) => {
     setScenarioId(nextScenario);
     setSystemState(createScenarioState(nextScenario));
@@ -118,8 +213,33 @@ export default function App() {
     showNotice('info', `Diagnose-Profil geladen: ${createScenarioState(nextScenario).scenarioLabel}`);
   };
 
-  const handleDeepScan = () => {
+  const handleDeepScan = async () => {
     setIsScanning(true);
+    if (isElectronWindows && window.btSanitizerElectron) {
+      try {
+        const winScan = await window.btSanitizerElectron.scanSystem();
+        setSystemState((prev) => ({
+          ...prev,
+          isElevatedAdmin: winScan.isAdmin ?? prev.isElevatedAdmin,
+          lastScanTimestamp: winScan.timestamp ?? new Date().toLocaleTimeString('de-DE'),
+          consoleLogs: winScan.log
+            ? [
+                ...prev.consoleLogs,
+                {
+                  ...winScan.log,
+                  id: `win-scan-${Date.now()}`,
+                },
+              ]
+            : prev.consoleLogs,
+        }));
+        setIsScanning(false);
+        showNotice('success', 'Lokaler Windows-Bluetooth-Systemscan abgeschlossen.');
+        return;
+      } catch {
+        // Continue to deterministic workbench scan
+      }
+    }
+
     setTimeout(() => {
       setSystemState((prev) => ({
         ...prev,
@@ -141,32 +261,80 @@ export default function App() {
       }));
       setIsScanning(false);
       showNotice('info', 'Tiefenanalyse erfolgreich aktualisiert (Read-Only).');
-    }, 320);
+    }, 280);
   };
 
   const handleRecommendedCleanup = () => {
+    const ghostActions: ElectronRepairAction[] = systemState.devices
+      .filter((d) => d.status === 'ghost' && canCleanDevice(d, unlockedWhitelistIds))
+      .map((d) => ({ type: 'remove_device', instanceId: d.instanceId }));
+    const comPortsToFree = systemState.comPorts
+      .filter((c) => c.isOrphanedBlocked)
+      .map((c) => c.portNumber);
+    const actions: ElectronRepairAction[] = [
+      ...ghostActions,
+      ...(comPortsToFree.length > 0
+        ? [{ type: 'clear_com_ports' as const, ports: comPortsToFree }]
+        : []),
+      { type: 'service_restart', serviceName: 'DeviceAssociationService' },
+      { type: 'service_restart', serviceName: 'BTAGService' },
+      { type: 'service_restart', serviceName: 'bthserv' },
+    ];
+
     const res = executeCleanup(systemState, {
       mode: 'recommended',
       unlockedWhitelistIds,
+      disableHandsFreeConflict,
       dryRun,
     });
     setSystemState(res.nextState);
     setConsoleOpen(true);
     showNotice(dryRun ? 'info' : 'success', res.summaryMessage);
+
+    if (isElectronWindows) {
+      void dispatchElectronRepair('Empfohlene Tiefenbereinigung', actions, dryRun);
+    }
   };
 
   const handlePreset = (preset: 'pairing_loop' | 'audio_fix' | 'com_ports') => {
     const res = executeCleanup(systemState, {
       mode: preset,
       unlockedWhitelistIds,
+      disableHandsFreeConflict: preset === 'audio_fix' ? disableHandsFreeConflict : false,
       dryRun,
     });
     setSystemState(res.nextState);
     setConsoleOpen(true);
     showNotice(dryRun ? 'info' : 'success', res.summaryMessage);
+
+    if (isElectronWindows) {
+      const actions: ElectronRepairAction[] = [];
+      if (preset === 'pairing_loop') {
+        systemState.devices
+          .filter((d) => d.hasPairingLoopArtifact && d.status === 'ghost')
+          .forEach((d) => actions.push({ type: 'remove_device', instanceId: d.instanceId }));
+        actions.push({ type: 'service_restart', serviceName: 'DeviceAssociationService' });
+      } else if (preset === 'audio_fix') {
+        systemState.devices
+          .filter((d) => d.isOrphanAudioEndpoint)
+          .forEach((d) => actions.push({ type: 'remove_device', instanceId: d.instanceId }));
+        actions.push({ type: 'service_restart', serviceName: 'BTAGService' });
+        actions.push({ type: 'service_restart', serviceName: 'bthserv' });
+        actions.push({ type: 'service_restart', serviceName: 'Audiosrv' });
+      } else if (preset === 'com_ports') {
+        const ports = systemState.comPorts
+          .filter((c) => c.isOrphanedBlocked)
+          .map((c) => c.portNumber);
+        if (ports.length > 0) actions.push({ type: 'clear_com_ports', ports });
+      }
+      void dispatchElectronRepair(`Preset: ${preset}`, actions, dryRun);
+    }
   };
 
   const handleCleanSelected = (deviceIds: string[]) => {
+    const selectedTargets = systemState.devices.filter(
+      (d) => deviceIds.includes(d.id) && canCleanDevice(d, unlockedWhitelistIds)
+    );
     const res = executeCleanup(systemState, {
       mode: 'selected',
       selectedDeviceIds: deviceIds,
@@ -176,9 +344,22 @@ export default function App() {
     setSystemState(res.nextState);
     setConsoleOpen(true);
     showNotice(dryRun ? 'info' : 'success', res.summaryMessage);
+
+    if (isElectronWindows) {
+      const actions: ElectronRepairAction[] = selectedTargets.map((d) => ({
+        type: 'remove_device',
+        instanceId: d.instanceId,
+      }));
+      void dispatchElectronRepair('Ausgewählte Geräte entfernen', actions, dryRun);
+    }
   };
 
   const handleFreeComPorts = (ports?: number[]) => {
+    const targetPorts =
+      ports && ports.length > 0
+        ? ports
+        : systemState.comPorts.filter((c) => c.isOrphanedBlocked).map((c) => c.portNumber);
+
     const res = executeCleanup(systemState, {
       mode: 'com_ports',
       selectedComPorts: ports,
@@ -188,13 +369,42 @@ export default function App() {
     setSystemState(res.nextState);
     setConsoleOpen(true);
     showNotice(dryRun ? 'info' : 'success', res.summaryMessage);
+
+    if (isElectronWindows && targetPorts.length > 0) {
+      void dispatchElectronRepair(
+        'Verwaiste COM-Ports freigeben',
+        [{ type: 'clear_com_ports', ports: targetPorts }],
+        dryRun
+      );
+    }
   };
 
   const handleTroubleshooter = (deviceId: string) => {
+    const targetDevice = systemState.devices.find((d) => d.id === deviceId);
     const res = applyTroubleshooterFix(systemState, deviceId, dryRun);
     setSystemState(res.nextState);
     setConsoleOpen(true);
     showNotice(dryRun ? 'info' : 'success', res.message);
+
+    if (isElectronWindows && targetDevice) {
+      const plan = buildTroubleshooterPlan(targetDevice);
+      const actions: ElectronRepairAction[] = [];
+      if (plan.problemInfo.recommendedAction === 'remove_ghost') {
+        actions.push({ type: 'remove_device', instanceId: targetDevice.instanceId });
+      } else if (plan.problemInfo.recommendedAction === 'enable_device') {
+        actions.push({ type: 'enable_device', instanceId: targetDevice.instanceId });
+      } else if (plan.problemInfo.recommendedAction === 'rescan_drivers') {
+        actions.push({ type: 'scan_devices' });
+        actions.push({ type: 'restart_device', instanceId: targetDevice.instanceId });
+      } else if (plan.problemInfo.recommendedAction === 'restart_device') {
+        actions.push({ type: 'restart_device', instanceId: targetDevice.instanceId });
+      }
+      void dispatchElectronRepair(
+        `Fehler-Assistent (${targetDevice.friendlyName})`,
+        actions,
+        dryRun
+      );
+    }
     return { success: res.success, message: res.message };
   };
 
@@ -209,6 +419,13 @@ export default function App() {
       dryRun ? 'info' : 'success',
       `${dryRun ? '[Dry-Run] ' : ''}Dienst ${serviceName}: Aktion „${action}“ ausgeführt.`
     );
+    if (isElectronWindows) {
+      void dispatchElectronRepair(
+        `Dienst ${serviceName} (${action})`,
+        [{ type: 'service_restart', serviceName }],
+        dryRun
+      );
+    }
   };
 
   const handleResetStack = () => {
@@ -221,9 +438,21 @@ export default function App() {
         ? 'Dry-Run: Bluetooth-Stack-Neustartsequenz erfolgreich simuliert.'
         : 'Bluetooth-Stack & Dienste sauber neu gestartet und verifiziert.'
     );
+    if (isElectronWindows) {
+      void dispatchElectronRepair(
+        'Bluetooth-Stack-Neustart',
+        [
+          { type: 'service_restart', serviceName: 'DeviceAssociationService' },
+          { type: 'service_restart', serviceName: 'bthserv' },
+          { type: 'service_restart', serviceName: 'BTAGService' },
+        ],
+        dryRun
+      );
+    }
   };
 
   const handleRemoveDriver = (publishedName: string) => {
+    const pkg = systemState.driverPackages.find((p) => p.publishedName === publishedName);
     const next = removeDriverPackage(systemState, publishedName, dryRun);
     setSystemState(next);
     setConsoleOpen(true);
@@ -231,6 +460,64 @@ export default function App() {
       dryRun ? 'info' : 'success',
       `${dryRun ? '[Dry-Run] ' : ''}Treiberpaket ${publishedName} sicher ohne /force verarbeitet.`
     );
+    if (isElectronWindows && pkg && !pkg.inUse) {
+      void dispatchElectronRepair(
+        `DriverStore-Hygiene (${publishedName})`,
+        [{ type: 'delete_driver', publishedName }],
+        dryRun
+      );
+    }
+  };
+
+  const handleApplySecurityHardening = (options: SecurityHardeningOptions) => {
+    const res = applySecurityHardening(systemState, options);
+    setSystemState(res.nextState);
+    setConsoleOpen(true);
+    showNotice(options.dryRun ? 'info' : 'success', res.message);
+
+    if (isElectronWindows) {
+      void dispatchElectronRepair(
+        'Security-Hardening (NIST/Anti-KNOB)',
+        [
+          {
+            type: 'harden_security',
+            keySize: options.keySize,
+            disableDiscoverable: options.disableDiscoverable,
+            disableAdvertising: options.disableAdvertising,
+            disablePrepairing: options.disablePrepairing,
+            disableProximal: options.disableProximal,
+          },
+        ],
+        options.dryRun
+      );
+    }
+  };
+
+  const handleRollbackSecurity = async () => {
+    const res = rollbackSecurityHardening(systemState, dryRun);
+    setSystemState(res.nextState);
+    setConsoleOpen(true);
+    showNotice(dryRun ? 'info' : 'success', res.message);
+
+    if (isElectronWindows && window.btSanitizerElectron) {
+      try {
+        const ipcRes = await window.btSanitizerElectron.rollbackSecurity({ dryRun });
+        if (ipcRes.logs && ipcRes.logs.length > 0) {
+          setSystemState((prev) => ({
+            ...prev,
+            consoleLogs: [
+              ...prev.consoleLogs,
+              ...ipcRes.logs.map((entry, idx) => ({
+                ...entry,
+                id: `win-rollback-${Date.now()}-${idx}`,
+              })),
+            ],
+          }));
+        }
+      } catch {
+        // Already surfaced cleanly
+      }
+    }
   };
 
   const handleManualBackup = () => {
@@ -251,6 +538,48 @@ export default function App() {
       ],
     }));
     showNotice('success', `Snapshot gespeichert unter ./${bak.folderName}/`);
+  };
+
+  const handleDownloadRepairScript = () => {
+    const script = generateRepairPowerShellScript(systemState, {
+      includeModule1Ghosts: true,
+      includeModule2ComDb: true,
+      includeModule3AudioAndPairing: true,
+      includeModule4ProblemCodes: true,
+      includeModule5DriverStore: true,
+      includeModule6SecurityHardening: true,
+      keySize: systemState.securityPolicy.minimumEncryptionKeySize === 7 ? 7 : 16,
+      disableHandsFreeConflict,
+      disableDiscoverable: true,
+      disableAdvertising: true,
+      disablePrepairing: true,
+      disableProximal: true,
+      unlockedHidIds: unlockedWhitelistIds,
+    });
+    triggerTextDownload('BT-Sanitizer-Repair.ps1', script, 'text/plain;charset=utf-8');
+    showNotice(
+      'success',
+      'BT-Sanitizer-Repair.ps1 heruntergeladen. Unter Windows als Administrator starten (unterstützt -DryRun & -RollbackSecurity).'
+    );
+  };
+
+  const handleExportAuditReport = (format: 'markdown' | 'json' | 'csv') => {
+    const content = exportAuditReport(systemState, format);
+    const ext = format === 'markdown' ? 'md' : format;
+    const mime =
+      format === 'json'
+        ? 'application/json'
+        : format === 'csv'
+          ? 'text/csv;charset=utf-8'
+          : 'text/markdown;charset=utf-8';
+    triggerTextDownload(`bt-sanitizer-audit-report.${ext}`, content, mime);
+    showNotice('success', `Audit-Bericht (.${ext}) heruntergeladen.`);
+  };
+
+  const handleOpenBackupsFolder = () => {
+    if (window.btSanitizerElectron) {
+      void window.btSanitizerElectron.openBackupsFolder();
+    }
   };
 
   const handleCopyConsole = async () => {
@@ -337,7 +666,7 @@ export default function App() {
             className="w-full px-2.5 py-1.5 text-xs bg-[#0B0F17] border border-[#243148] rounded-md text-[#DCE4F2] focus:outline-none focus:border-[#2B7FFF]"
           >
             <option value="default_issues">Typisches Fehlerbild (Code 43)</option>
-            <option value="heavy_fragmentation">Schwere COM- & Audio-Fragmentierung</option>
+            <option value="heavy_fragmentation">Schwere COM- &amp; Audio-Fragmentierung</option>
             <option value="no_adapter">Randfall: Kein Adapter / Kein Admin</option>
           </select>
         </div>
@@ -453,17 +782,75 @@ export default function App() {
 
         {/* Main Scrollable Viewport */}
         <main className="flex-1 overflow-y-auto p-4 lg:p-6">
-          <div className="max-w-[1380px] mx-auto">
+          <div className="max-w-[1380px] mx-auto space-y-5">
+            {/* Environment Execution Mode Banner */}
+            <div
+              data-testid="environment-mode-banner"
+              className={`rounded-lg border px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                isElectronWindows
+                  ? 'bg-[#0E1E17] border-[#1E4735] text-[#D1F5E0]'
+                  : 'bg-[#101827] border-[#21324F] text-[#CBD5E7]'
+              }`}
+            >
+              <div className="flex items-start sm:items-center gap-2.5">
+                <Monitor
+                  className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
+                    isElectronWindows ? 'text-[#4ADE80]' : 'text-[#60A5FA]'
+                  }`}
+                  aria-hidden="true"
+                />
+                <div>
+                  <span className="font-semibold text-white">
+                    {isElectronWindows
+                      ? 'Desktop-Modus (Echte Windows-Reparatur aktiv)'
+                      : 'Browser-Analyse- & Skript-Modus (PowerShell-Export bereit)'}
+                  </span>
+                  <span className="text-[#8B9BB6] ml-2">
+                    {isElectronWindows
+                      ? `Lokale Execution via contextBridge · UAC: ${electronEnv?.isAdmin ? 'Administrator' : 'Standardbenutzer'}`
+                      : 'Browser haben keinen Direktzugriff auf Windows-Registry/PnP — vollständige lokale Reparatur via BT-Sanitizer-Repair.ps1 oder Windows-.exe.'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {isElectronWindows ? (
+                  <button
+                    type="button"
+                    onClick={handleOpenBackupsFolder}
+                    className="px-3 py-1.5 text-xs font-medium bg-[#142D22] hover:bg-[#1A3B2C] border border-[#265640] text-[#D5F5E3] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Backup-Ordner</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleDownloadRepairScript}
+                    className="px-3 py-1.5 text-xs font-semibold bg-[#182844] hover:bg-[#21365C] border border-[#2C4775] text-[#DBEAFE] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>BT-Sanitizer-Repair.ps1 laden</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
             {activeTab === 'dashboard' && (
               <DashboardView
                 state={systemState}
                 health={healthReport}
                 dryRun={dryRun}
                 isScanning={isScanning}
+                isElectronWindows={isElectronWindows}
+                disableHandsFreeConflict={disableHandsFreeConflict}
                 onToggleDryRun={setDryRun}
+                onToggleHandsFreeConflict={setDisableHandsFreeConflict}
                 onRunDeepScan={handleDeepScan}
                 onRunRecommendedCleanup={handleRecommendedCleanup}
                 onRunPreset={handlePreset}
+                onDownloadRepairScript={handleDownloadRepairScript}
+                onExportAuditReport={handleExportAuditReport}
                 onNavigate={(t) => setActiveTab(t)}
               />
             )}
@@ -509,13 +896,26 @@ export default function App() {
               />
             )}
 
+            {activeTab === 'security' && (
+              <SecurityHardeningView
+                policy={systemState.securityPolicy}
+                eventLogs={systemState.eventLogs}
+                dryRun={dryRun}
+                onApplyHardening={handleApplySecurityHardening}
+                onRollbackSecurity={handleRollbackSecurity}
+              />
+            )}
+
             {activeTab === 'forensics' && (
               <ForensicsBackupsView
                 registryAudits={systemState.registryAudits}
                 eventLogs={systemState.eventLogs}
                 backups={systemState.backups}
                 consoleLogs={systemState.consoleLogs}
+                isElectronWindows={isElectronWindows}
                 onCreateManualBackup={handleManualBackup}
+                onExportAuditReport={handleExportAuditReport}
+                onOpenBackupsFolder={handleOpenBackupsFolder}
               />
             )}
 

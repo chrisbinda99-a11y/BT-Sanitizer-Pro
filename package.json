@@ -51,9 +51,12 @@
     },
     "files": [
       "dist/**/*",
-      "electron/main.cjs",
+      "electron/**/*",
       "LICENSE",
       "PRIVACY.md",
+      "SECURITY.md",
+      "CONTRIBUTING.md",
+      "CHANGELOG.md",
       "THIRD_PARTY_LICENSES.md",
       "README.md"
     ],

@@ -77,7 +77,7 @@ foreach ($Exe in $ExeFiles) {
 $ShaFile = Join-Path "$DistExeDir" "SHA256SUMS.txt"
 Set-Content -Path "$ShaFile" -Value $SumLines -Encoding UTF8
 
-foreach ($DocName in @("LICENSE", "THIRD_PARTY_LICENSES.md", "PRIVACY.md", "README.md")) {
+foreach ($DocName in @("LICENSE", "THIRD_PARTY_LICENSES.md", "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", "README.md")) {
     $SrcDoc = Join-Path "$ProjectRoot" "$DocName"
     if (Test-Path "$SrcDoc") {
         Copy-Item -Path "$SrcDoc" -Destination (Join-Path "$DistExeDir" "$DocName") -Force

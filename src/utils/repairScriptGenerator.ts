@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
+import {
+  sanitizeComPortNumber,
+  sanitizeOemInfName,
+  sanitizePnpInstanceId,
+} from '../engine/bluetoothLogic';
+import { SystemState } from '../engine/types';
+
+export interface RepairScriptOptions {
+  includeModule1Ghosts: boolean;
+  includeModule2ComDb: boolean;
+  includeModule3AudioAndPairing: boolean;
+  includeModule4ProblemCodes: boolean;
+  includeModule5DriverStore: boolean;
+  includeModule6SecurityHardening: boolean;
+  keySize: 7 | 16;
+  disableHandsFreeConflict: boolean;
+  disableDiscoverable: boolean;
+  disableAdvertising: boolean;
+  disablePrepairing: boolean;
+  disableProximal: boolean;
+  unlockedHidIds?: string[];
+}
+
+export const DEFAULT_REPAIR_SCRIPT_OPTIONS: RepairScriptOptions = {
+  includeModule1Ghosts: true,
+  includeModule2ComDb: true,
+  includeModule3AudioAndPairing: true,
+  includeModule4ProblemCodes: true,
+  includeModule5DriverStore: true,
+  includeModule6SecurityHardening: true,
+  keySize: 16,
+  disableHandsFreeConflict: false,
+  disableDiscoverable: true,
+  disableAdvertising: true,
+  disablePrepairing: true,
+  disableProximal: true,
+};
+
+function safePsLiteral(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+export function generateRepairPowerShellScript(
+  state: SystemState,
+  options: RepairScriptOptions = DEFAULT_REPAIR_SCRIPT_OPTIONS
+): string {
+  const unlockedSet = new Set(options.unlockedHidIds ?? []);
+
+  const ghostInstanceIds = state.devices
+    .filter(
+      (d) =>
+        d.status === 'ghost' &&
+        (!d.isActiveInputDevice || unlockedSet.has(d.id))
+    )
+    .map((d) => sanitizePnpInstanceId(d.instanceId));
+
+  const restartInstanceIds = state.devices
+    .filter((d) => d.problemCode === 43 || d.problemCode === 10 || d.problemCode === 31)
+    .map((d) => sanitizePnpInstanceId(d.instanceId));
+
+  const enableInstanceIds = state.devices
+    .filter((d) => d.problemCode === 22)
+    .map((d) => sanitizePnpInstanceId(d.instanceId));
+
+  const orphanComPorts = state.comPorts
+    .filter((c) => c.isOrphanedBlocked)
+    .map((c) => sanitizeComPortNumber(c.portNumber));
+
+  const outdatedOemInfs = state.driverPackages
+    .filter((p) => !p.inUse && p.isOutdatedDuplicate)
+    .map((p) => sanitizeOemInfName(p.publishedName));
+
+  const keySize = options.keySize === 7 ? 7 : 16;
+
+  const ghostArrayLiteral = ghostInstanceIds
+    .map((id) => `    '${safePsLiteral(id)}'`)
+    .join(",\n");
+  const restartArrayLiteral = restartInstanceIds
+    .map((id) => `    '${safePsLiteral(id)}'`)
+    .join(",\n");
+  const enableArrayLiteral = enableInstanceIds
+    .map((id) => `    '${safePsLiteral(id)}'`)
+    .join(",\n");
+  const comArrayLiteral = orphanComPorts.join(', ');
+  const driverArrayLiteral = outdatedOemInfs
+    .map((inf) => `    '${safePsLiteral(inf)}'`)
+    .join(",\n");
+
+  const lines: string[] = [
+    '<#',
+    'SPDX-License-Identifier: MIT',
+    'Copyright (c) 2026 Tiktakticus',
+    'https://github.com/chrisbinda99-a11y/bt-sanitizer-pro',
+    '',
+    '.SYNOPSIS',
+    '  BT-Sanitizer Pro — Deterministisches Windows-Bluetooth-Reparatur- & Hardening-Skript',
+    '  (Browser-Export für lokale Ausführung unter Windows 10 / 11 mit Administratorrechten)',
+    '',
+    '.PARAMETER DryRun',
+    '  Simuliert sämtliche Eingriffe ohne Schreiboperationen auf Registry, PnP oder Dienste.',
+    '',
+    '.PARAMETER RollbackSecurity',
+    '  Setzt die Bluetooth-Sicherheits-Policies unter',
+    '  HKLM\\SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth auf Windows-Standard zurück.',
+    '',
+    '.EXAMPLE',
+    '  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\BT-Sanitizer-Repair.ps1 -DryRun',
+    '  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\BT-Sanitizer-Repair.ps1',
+    '  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\BT-Sanitizer-Repair.ps1 -RollbackSecurity',
+    '#>',
+    '',
+    '#requires -Version 5.1',
+    '[CmdletBinding()]',
+    'param(',
+    '    [switch]$DryRun,',
+    '    [switch]$RollbackSecurity',
+    ')',
+    '',
+    "$ErrorActionPreference = 'Stop'",
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# 0. UAC-Administrator-Prüfung (Sicherheitssperre)',
+    '# ---------------------------------------------------------------------------',
+    '$CurrentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()',
+    '$Principal = New-Object Security.Principal.WindowsPrincipal($CurrentIdentity)',
+    '$IsAdmin = $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
+    '',
+    'if (-not $IsAdmin) {',
+    '    Write-Host "[FEHLER] BT-Sanitizer Pro benötigt Administratorrechte (UAC-Elevation)." -ForegroundColor Red',
+    '    Write-Host "Bitte PowerShell \'Als Administrator ausführen\' wählen und Skript erneut starten." -ForegroundColor Yellow',
+    '    exit 5',
+    '}',
+    '',
+    "$Timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'",
+    '$BackupDir = Join-Path (Get-Location) ("backups\\" + $Timestamp)',
+    "$PolicyKey = 'HKLM\\SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth'",
+    '',
+    'Write-Host "=== BT-Sanitizer Pro Reparatur-Engine ===" -ForegroundColor Cyan',
+    'Write-Host ("Modus: " + ($(if ($DryRun) { \'DRY-RUN (Simulation)\' } elseif ($RollbackSecurity) { \'ROLLBACK SECURITY\' } else { \'LIVE-REPARATUR\' }))) -ForegroundColor Cyan',
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Modul 7 (Vorab-Pflicht): Registry-Backups & Systemwiederherstellungspunkt',
+    '# ---------------------------------------------------------------------------',
+    'function Invoke-MandatoryBackup {',
+    '    param([string]$Reason)',
+    '    if ($DryRun) {',
+    '        Write-Host "[DRY-RUN] Würde Backup-Ordner anlegen: $BackupDir" -ForegroundColor Yellow',
+    '        return',
+    '    }',
+    '    New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null',
+    '    $ExportTargets = @(',
+    "        @{ Key = 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter'; File = 'com_name_arbiter.reg' },",
+    "        @{ Key = 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices'; File = 'bthport_devices.reg' },",
+    "        @{ Key = 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHLE\\Parameters'; File = 'bthle_parameters.reg' },",
+    "        @{ Key = $PolicyKey; File = 'bluetooth_policies.reg' }",
+    '    )',
+    '    foreach ($t in $ExportTargets) {',
+    '        $OutFile = Join-Path $BackupDir $t.File',
+    '        & reg.exe export $t.Key $OutFile /y 2>$null | Out-Null',
+    '    }',
+    '    $Snapshot = [PSCustomObject]@{',
+    "        exportedAt = (Get-Date).ToString('o')",
+    '        reason = $Reason',
+    '        devicesBefore = @(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Select-Object FriendlyName, InstanceId, Status, Problem)',
+    '    }',
+    "    $Snapshot | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $BackupDir 'pre_repair_snapshot.json') -Encoding UTF8",
+    '',
+    '    try {',
+    '        Checkpoint-Computer -Description ("BT-Sanitizer Pro: " + $Reason) -RestorePointType \'MODIFY_SETTINGS\' -ErrorAction Stop',
+    '        Write-Host "[BACKUP] Systemwiederherstellungspunkt + .reg-Exporte in $BackupDir gesichert." -ForegroundColor Green',
+    '    } catch {',
+    '        Write-Host "[BACKUP] .reg-Exporte & JSON-Snapshot in $BackupDir gesichert (Computerschutz deaktiviert/24h-Sperre)." -ForegroundColor DarkYellow',
+    '    }',
+    '}',
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# 1-Klick Security-Rollback Option',
+    '# ---------------------------------------------------------------------------',
+    'if ($RollbackSecurity) {',
+    "    Invoke-MandatoryBackup -Reason 'Security-Policy-Rollback'",
+    '    $PolicyNames = @(',
+    "        'EnableMinimumEncryptionKeySize',",
+    "        'MinimumEncryptionKeySize',",
+    "        'AllowDiscoverableMode',",
+    "        'AllowAdvertising',",
+    "        'AllowPrepairing',",
+    "        'AllowPromptedProximalConnections'",
+    '    )',
+    '    foreach ($Name in $PolicyNames) {',
+    '        if ($DryRun) {',
+    '            Write-Host ("[DRY-RUN] reg.exe delete " + $PolicyKey + " /v " + $Name + " /f") -ForegroundColor Yellow',
+    '        } else {',
+    '            & reg.exe delete $PolicyKey /v $Name /f 2>$null | Out-Null',
+    '            Write-Host "[ROLLBACK] Zurückgesetzt auf Windows-Standard: $Name" -ForegroundColor Green',
+    '        }',
+    '    }',
+    '    exit 0',
+    '}',
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Vorher-Status erfassen (Modul 7 Verifikation)',
+    '# ---------------------------------------------------------------------------',
+    "$BeforeDevices = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.Class -eq 'Bluetooth' -or $_.InstanceId -match 'BTHENUM|BTHLE' })",
+    "$BeforeFaulty = @($BeforeDevices | Where-Object { $_.Problem -ne 0 -and $_.Status -ne 'OK' }).Count",
+    '',
+    "Invoke-MandatoryBackup -Reason 'BT-Sanitizer-Pro-Tiefenbereinigung'",
+  ];
+
+  // Modul 1
+  lines.push(
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Modul 1: Ghost- & Phantom-Geräte entfernen (HID-Schutz aktiv)',
+    '# ---------------------------------------------------------------------------'
+  );
+  if (options.includeModule1Ghosts) {
+    lines.push(
+      'Write-Host "`n[Modul 1] Entferne verwaiste Ghost-/Unplugged-Instanzen..." -ForegroundColor Cyan',
+      '$GhostInstanceIds = @(',
+      ghostArrayLiteral,
+      ')',
+      'foreach ($InstId in $GhostInstanceIds) {',
+      "    if ($InstId -notmatch '^[A-Za-z0-9\\\\&_\\-{}.]+$') { continue }",
+      '    if ($DryRun) {',
+      '        Write-Host ("[DRY-RUN] pnputil.exe /remove-device " + $InstId) -ForegroundColor Yellow',
+      '    } else {',
+      '        & pnputil.exe /remove-device $InstId | Out-Host',
+      '    }',
+      '}'
+    );
+  } else {
+    lines.push('# Modul 1 deaktiviert durch Export-Auswahl');
+  }
+
+  // Modul 2
+  lines.push(
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Modul 2: Verwaiste BT-SPP ComDB-Bits freigeben (COM1/2 & SERIALCOMM geschützt)',
+    '# ---------------------------------------------------------------------------'
+  );
+  if (options.includeModule2ComDb) {
+    lines.push(
+      'Write-Host "`n[Modul 2] Bereinige verwaiste BT-SPP ComDB-Reservierungen..." -ForegroundColor Cyan',
+      `$OrphanComPorts = @(${comArrayLiteral})`,
+      'if ($OrphanComPorts.Count -gt 0) {',
+      "    $ArbiterPath = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter'",
+      "    $SerialComm = Get-ItemProperty -Path 'HKLM:\\HARDWARE\\DEVICEMAP\\SERIALCOMM' -ErrorAction SilentlyContinue",
+      '    $ActiveComMap = @{}',
+      '    if ($SerialComm) {',
+      "        $SerialComm.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object {",
+      '            $ActiveComMap[$_.Value.ToString().ToUpper()] = $true',
+      '        }',
+      '    }',
+      '    if ($DryRun) {',
+      '        Write-Host ("[DRY-RUN] Würde ComDB-Bits bereinigen für: " + (($OrphanComPorts | ForEach-Object { "COM$_" }) -join \', \')) -ForegroundColor Yellow',
+      '    } else {',
+      "        $RawComDb = [byte[]](Get-ItemProperty -Path $ArbiterPath -Name 'ComDB').ComDB",
+      '        foreach ($Port in $OrphanComPorts) {',
+      '            if ($Port -le 2 -or $ActiveComMap.ContainsKey("COM$Port")) {',
+      '                Write-Host "[SCHUTZ] COM$Port ist aktiv oder Systemport — übersprungen." -ForegroundColor DarkYellow',
+      '                continue',
+      '            }',
+      '            $ByteIndex = [math]::Floor(($Port - 1) / 8)',
+      '            $BitIndex = ($Port - 1) % 8',
+      '            if ($ByteIndex -lt $RawComDb.Length) {',
+      '                $RawComDb[$ByteIndex] = $RawComDb[$ByteIndex] -band (-bnot (1 -shl $BitIndex))',
+      '                Write-Host "[OK] COM$Port in ComDB freigegeben." -ForegroundColor Green',
+      '            }',
+      '        }',
+      "        Set-ItemProperty -Path $ArbiterPath -Name 'ComDB' -Value $RawComDb -Type Binary",
+      '    }',
+      '}'
+    );
+  } else {
+    lines.push('# Modul 2 deaktiviert durch Export-Auswahl');
+  }
+
+  // Modul 3
+  lines.push(
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Modul 3: Bluetooth-Audio, HFP/SCO-Option & Pairing-Loop-Dienste neu starten',
+    '# ---------------------------------------------------------------------------'
+  );
+  if (options.includeModule3AudioAndPairing) {
+    lines.push(
+      'Write-Host "`n[Modul 3] Stabilisiere Audio-Endpunkte, Pairing-Caches & Dienste..." -ForegroundColor Cyan'
+    );
+    if (options.disableHandsFreeConflict) {
+      lines.push(
+        'if ($DryRun) {',
+        '    Write-Host \'[DRY-RUN] reg.exe add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\HandsFree" /v SCOEnabled /t REG_DWORD /d 0 /f\' -ForegroundColor Yellow',
+        '} else {',
+        '    & reg.exe add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\HandsFree" /v SCOEnabled /t REG_DWORD /d 0 /f | Out-Null',
+        "    Write-Host '[OK] Hands-Free SCO-Konflikt deaktiviert (SCOEnabled=0).' -ForegroundColor Green",
+        '}'
+      );
+    }
+    lines.push(
+      "$OrderedServices = @('BTAGService', 'bthserv', 'DeviceAssociationService', 'Audiosrv')",
+      'foreach ($Svc in $OrderedServices) {',
+      '    if ($DryRun) {',
+      '        Write-Host "[DRY-RUN] Restart-Service -Name $Svc -Force" -ForegroundColor Yellow',
+      '    } else {',
+      '        Restart-Service -Name $Svc -Force -ErrorAction SilentlyContinue',
+      '        Write-Host "[OK] Dienst neu gestartet: $Svc" -ForegroundColor Green',
+      '    }',
+      '}'
+    );
+  } else {
+    lines.push('# Modul 3 deaktiviert durch Export-Auswahl');
+  }
+
+  // Modul 4
+  lines.push(
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Modul 4: Automatisierte Problemcode-Heilung (Code 10/22/28/31/43)',
+    '# ---------------------------------------------------------------------------'
+  );
+  if (options.includeModule4ProblemCodes) {
+    lines.push(
+      'Write-Host "`n[Modul 4] Heile aktive Geräte-Problemcodes..." -ForegroundColor Cyan',
+      '$EnableIds = @(',
+      enableArrayLiteral,
+      ')',
+      'foreach ($InstId in $EnableIds) {',
+      "    if ($InstId -notmatch '^[A-Za-z0-9\\\\&_\\-{}.]+$') { continue }",
+      '    if ($DryRun) {',
+      '        Write-Host ("[DRY-RUN] pnputil.exe /enable-device " + $InstId) -ForegroundColor Yellow',
+      '    } else {',
+      '        & pnputil.exe /enable-device $InstId | Out-Host',
+      '    }',
+      '}',
+      '$RestartIds = @(',
+      restartArrayLiteral,
+      ')',
+      'foreach ($InstId in $RestartIds) {',
+      "    if ($InstId -notmatch '^[A-Za-z0-9\\\\&_\\-{}.]+$') { continue }",
+      '    if ($DryRun) {',
+      '        Write-Host ("[DRY-RUN] pnputil.exe /restart-device " + $InstId) -ForegroundColor Yellow',
+      '    } else {',
+      '        & pnputil.exe /restart-device $InstId | Out-Host',
+      '    }',
+      '}',
+      'if ($DryRun) {',
+      '    Write-Host "[DRY-RUN] pnputil.exe /scan-devices" -ForegroundColor Yellow',
+      '} else {',
+      '    & pnputil.exe /scan-devices | Out-Host',
+      '}'
+    );
+  } else {
+    lines.push('# Modul 4 deaktiviert durch Export-Auswahl');
+  }
+
+  // Modul 5
+  lines.push(
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Modul 5: DriverStore-Hygiene (strikt OHNE /force)',
+    '# ---------------------------------------------------------------------------'
+  );
+  if (options.includeModule5DriverStore) {
+    lines.push(
+      'Write-Host "`n[Modul 5] Entferne veraltete unbenutzte Treiberpakete (ohne /force)..." -ForegroundColor Cyan',
+      '$OutdatedInfs = @(',
+      driverArrayLiteral,
+      ')',
+      'foreach ($Inf in $OutdatedInfs) {',
+      "    if ($Inf -notmatch '^oem\\d+\\.inf$') { continue }",
+      '    if ($DryRun) {',
+      '        Write-Host "[DRY-RUN] pnputil.exe /delete-driver $Inf" -ForegroundColor Yellow',
+      '    } else {',
+      '        & pnputil.exe /delete-driver $Inf | Out-Host',
+      '    }',
+      '}'
+    );
+  } else {
+    lines.push('# Modul 5 deaktiviert durch Export-Auswahl');
+  }
+
+  // Modul 6
+  lines.push(
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Modul 6: Wissenschaftliches Security-Hardening (NIST SP 800-121 / Anti-KNOB)',
+    '# ---------------------------------------------------------------------------'
+  );
+  if (options.includeModule6SecurityHardening) {
+    lines.push(
+      `Write-Host "\`n[Modul 6] Wende Bluetooth Security-Hardening (${keySize * 8}-Bit) an..." -ForegroundColor Cyan`,
+      '$Policies = @(',
+      "    @{ Name = 'EnableMinimumEncryptionKeySize'; Val = 1 },",
+      `    @{ Name = 'MinimumEncryptionKeySize'; Val = ${keySize} },`,
+      `    @{ Name = 'AllowDiscoverableMode'; Val = ${options.disableDiscoverable ? 0 : 1} },`,
+      `    @{ Name = 'AllowAdvertising'; Val = ${options.disableAdvertising ? 0 : 1} },`,
+      `    @{ Name = 'AllowPrepairing'; Val = ${options.disablePrepairing ? 0 : 1} },`,
+      `    @{ Name = 'AllowPromptedProximalConnections'; Val = ${options.disableProximal ? 0 : 1} }`,
+      ')',
+      'foreach ($Pol in $Policies) {',
+      '    if ($DryRun) {',
+      '        Write-Host ("[DRY-RUN] reg.exe add " + $PolicyKey + " /v " + $Pol.Name + " /t REG_DWORD /d " + $Pol.Val + " /f") -ForegroundColor Yellow',
+      '    } else {',
+      '        & reg.exe add $PolicyKey /v $Pol.Name /t REG_DWORD /d $Pol.Val /f | Out-Null',
+      '        Write-Host "[HARDENING] $($Pol.Name) = $($Pol.Val)" -ForegroundColor Green',
+      '    }',
+      '}'
+    );
+  } else {
+    lines.push('# Modul 6 deaktiviert durch Export-Auswahl');
+  }
+
+  // Modul 7 Verifikation
+  lines.push(
+    '',
+    '# ---------------------------------------------------------------------------',
+    '# Modul 7: Nachher-Verifikation',
+    '# ---------------------------------------------------------------------------',
+    "$AfterDevices = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.Class -eq 'Bluetooth' -or $_.InstanceId -match 'BTHENUM|BTHLE' })",
+    "$AfterFaulty = @($AfterDevices | Where-Object { $_.Problem -ne 0 -and $_.Status -ne 'OK' }).Count",
+    '',
+    'Write-Host "`n=== Verifikation abgeschlossen ===" -ForegroundColor Cyan',
+    'Write-Host ("Vorher fehlerhaft: $BeforeFaulty | Nachher fehlerhaft: $AfterFaulty") -ForegroundColor Green',
+    'if (-not $DryRun) {',
+    '    Write-Host ("Backup gespeichert unter: $BackupDir") -ForegroundColor Gray',
+    '}'
+  );
+
+  return lines.join('\n') + '\n';
+}

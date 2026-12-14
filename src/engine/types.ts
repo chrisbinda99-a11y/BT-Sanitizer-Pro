@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 export type DeviceCategory =
   | 'Bluetooth'
   | 'AudioEndpoint'
@@ -167,6 +171,7 @@ export interface CleanupOptions {
   selectedDeviceIds?: string[];
   selectedComPorts?: number[];
   unlockedWhitelistIds: string[];
+  disableHandsFreeConflict?: boolean;
   dryRun: boolean;
 }
 
@@ -189,6 +194,128 @@ export interface TroubleshooterPlan {
   safetyNote: string;
 }
 
+export interface BluetoothSecurityPolicy {
+  enableMinimumEncryptionKeySize: boolean;
+  minimumEncryptionKeySize: 0 | 7 | 16;
+  allowDiscoverableMode: boolean;
+  allowAdvertising: boolean;
+  allowPrepairing: boolean;
+  allowPromptedProximalConnections: boolean;
+  usbSelectiveSuspendOptimized: boolean;
+  handsFreeScoDisabled: boolean;
+}
+
+export interface SecurityCheckItem {
+  id: string;
+  title: string;
+  standard: string;
+  passed: boolean;
+  severity: 'critical' | 'warning' | 'info';
+  currentValue: string;
+  targetValue: string;
+  explanation: string;
+}
+
+export interface SecurityAuditResult {
+  score: number;
+  grade: 'Gehärtet' | 'Solide' | 'Angreifbar' | 'Kritisch';
+  knobBlockedCount: number;
+  checks: SecurityCheckItem[];
+}
+
+export interface SecurityHardeningOptions {
+  keySize: 7 | 16;
+  disableDiscoverable: boolean;
+  disableAdvertising: boolean;
+  disablePrepairing: boolean;
+  disableProximal: boolean;
+  dryRun: boolean;
+}
+
+export interface RepairVerificationDiff {
+  timestamp: string;
+  reason: string;
+  beforeHealthScore: number;
+  afterHealthScore: number;
+  beforeSecurityScore: number;
+  afterSecurityScore: number;
+  removedDevicesCount: number;
+  freedComPortsCount: number;
+  removedDriversCount: number;
+  hardenedPoliciesCount: number;
+  backupFolder: string;
+}
+
+export interface ElectronEnvironment {
+  isElectron: boolean;
+  platform: string;
+  isWindows: boolean;
+  isAdmin: boolean;
+  appVersion: string;
+  backupsPath?: string;
+}
+
+export interface ElectronRepairAction {
+  type:
+    | 'remove_device'
+    | 'restart_device'
+    | 'enable_device'
+    | 'scan_devices'
+    | 'delete_driver'
+    | 'service_restart'
+    | 'clear_com_ports'
+    | 'harden_security';
+  instanceId?: string;
+  publishedName?: string;
+  serviceName?: string;
+  ports?: number[];
+  keySize?: 7 | 16;
+  disableDiscoverable?: boolean;
+  disableAdvertising?: boolean;
+  disablePrepairing?: boolean;
+  disableProximal?: boolean;
+}
+
+export interface ElectronRepairResponse {
+  success: boolean;
+  dryRun: boolean;
+  backupFolder?: string;
+  restorePointStatus?: string;
+  executedCount?: number;
+  logs: {
+    timestamp: string;
+    command: string;
+    returnCode: number;
+    mode: ConsoleLogEntry['mode'];
+    output: string;
+  }[];
+  summary: string;
+}
+
+export interface ElectronBridgeApi {
+  getEnvironment: () => Promise<ElectronEnvironment>;
+  scanSystem: () => Promise<{
+    supported: boolean;
+    isAdmin?: boolean;
+    timestamp?: string;
+    reason?: string;
+    log?: ConsoleLogEntry;
+  }>;
+  runRepair: (request: {
+    reason: string;
+    dryRun: boolean;
+    actions: ElectronRepairAction[];
+  }) => Promise<ElectronRepairResponse>;
+  rollbackSecurity: (options: { dryRun: boolean }) => Promise<ElectronRepairResponse>;
+  openBackupsFolder: () => Promise<{ ok: boolean; path?: string; error?: string | null }>;
+}
+
+declare global {
+  interface Window {
+    btSanitizerElectron?: ElectronBridgeApi;
+  }
+}
+
 export interface SystemState {
   scenarioId: DiagnosticScenarioId;
   scenarioLabel: string;
@@ -205,4 +332,7 @@ export interface SystemState {
   eventLogs: EventLogEntry[];
   backups: BackupRecord[];
   consoleLogs: ConsoleLogEntry[];
+  securityPolicy: BluetoothSecurityPolicy;
+  lastVerificationDiff: RepairVerificationDiff | null;
 }
+

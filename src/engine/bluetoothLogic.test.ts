@@ -1,17 +1,29 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applySecurityHardening,
   applyTroubleshooterFix,
   buildTroubleshooterPlan,
   calculateHealthIndex,
   canCleanDevice,
   clearComDbBits,
+  evaluateBluetoothSecurity,
   executeCleanup,
+  exportAuditReport,
   filterDevices,
   parseComDbBitmask,
   removeDriverPackage,
+  rollbackSecurityHardening,
+  sanitizeComPortNumber,
+  sanitizeOemInfName,
+  sanitizePnpInstanceId,
 } from './bluetoothLogic';
 import { createScenarioState } from './seedData';
+import { generateRepairPowerShellScript } from '../utils/repairScriptGenerator';
 
 test('parseComDbBitmask & clearComDbBits accurately handle COM1..COM256 bits and protect active ports', () => {
   const state = createScenarioState('default_issues');
@@ -40,7 +52,7 @@ test('parseComDbBitmask & clearComDbBits accurately handle COM1..COM256 bits and
   assert.ok(!remaining.includes(19), 'Orphan COM19 must be cleared');
 });
 
-test('calculateHealthIndex computes transparent score and improves after cleanup', () => {
+test('calculateHealthIndex computes transparent score, populates verification diff, and improves after cleanup', () => {
   const initial = createScenarioState('default_issues');
   const beforeReport = calculateHealthIndex(initial);
   assert.ok(beforeReport.score > 0 && beforeReport.score < 70, `Expected degraded score, got ${beforeReport.score}`);
@@ -51,10 +63,15 @@ test('calculateHealthIndex computes transparent score and improves after cleanup
   const cleaned = executeCleanup(initial, {
     mode: 'recommended',
     unlockedWhitelistIds: [],
+    disableHandsFreeConflict: true,
     dryRun: false,
   });
   const afterReport = calculateHealthIndex(cleaned.nextState);
   assert.ok(afterReport.score > beforeReport.score, 'Health score must rise after recommended cleanup');
+  assert.ok(cleaned.nextState.lastVerificationDiff, 'Verification diff must be recorded in live mode');
+  assert.equal(cleaned.nextState.lastVerificationDiff.beforeHealthScore, beforeReport.score);
+  assert.equal(cleaned.nextState.lastVerificationDiff.afterHealthScore, afterReport.score);
+  assert.equal(cleaned.nextState.securityPolicy.handsFreeScoDisabled, true);
 });
 
 test('Dry-Run mode never mutates devices, ComDB, or backups while logging simulated commands', () => {
@@ -68,6 +85,7 @@ test('Dry-Run mode never mutates devices, ComDB, or backups while logging simula
   assert.equal(dryResult.nextState.devices.length, initial.devices.length);
   assert.deepEqual(dryResult.nextState.comDbMask, initial.comDbMask);
   assert.equal(dryResult.nextState.backups.length, 0);
+  assert.equal(dryResult.nextState.lastVerificationDiff, null);
   assert.ok(dryResult.removedDevicesCount > 0, 'Dry-Run should report how many devices would be removed');
   assert.ok(
     dryResult.nextState.consoleLogs.some((l) => l.mode === 'DRY-RUN'),
@@ -135,4 +153,120 @@ test('Edge-case no_adapter scenario handles missing adapter and non-elevated UAC
     dryRun: false,
   });
   assert.ok(blocked.summaryMessage.includes('Administratorrechte'));
+});
+
+test('Input sanitizers accept valid Windows IDs and strictly reject command-injection payloads', () => {
+  assert.equal(
+    sanitizePnpInstanceId('USB\\VID_8087&PID_0033\\5&2F81A90C&0&10'),
+    'USB\\VID_8087&PID_0033\\5&2F81A90C&0&10'
+  );
+  assert.equal(
+    sanitizePnpInstanceId('SWD\\MMDEVAPI\\{0.0.0.00000000}.{f91c22aa}'),
+    'SWD\\MMDEVAPI\\{0.0.0.00000000}.{f91c22aa}'
+  );
+
+  for (const badId of [
+    '',
+    'USB\\VID_8087; calc.exe',
+    'BTHENUM\\DEV$(whoami)',
+    'BTHENUM\\DEV`id`',
+    'BTHENUM\\DEV|powershell',
+    'BTHENUM\\..\\SYSTEM',
+    'BTHENUM\\DEV\nrm -rf',
+  ]) {
+    assert.throws(() => sanitizePnpInstanceId(badId), /Ungültige/);
+  }
+
+  assert.equal(sanitizeOemInfName('OEM42.INF'), 'oem42.inf');
+  assert.throws(() => sanitizeOemInfName('oem42.inf /force'));
+  assert.throws(() => sanitizeOemInfName('evil.exe'));
+
+  assert.equal(sanitizeComPortNumber(8), 8);
+  assert.throws(() => sanitizeComPortNumber(1));
+  assert.throws(() => sanitizeComPortNumber(2));
+  assert.throws(() => sanitizeComPortNumber(300));
+});
+
+test('Module 6 Security-Hardening evaluates NIST SP 800-121 / Anti-KNOB policies, detects Event-ID 49, and supports 1-click rollback', () => {
+  const initial = createScenarioState('default_issues');
+  const beforeAudit = evaluateBluetoothSecurity(initial.securityPolicy, initial.eventLogs);
+  assert.ok(beforeAudit.knobBlockedCount >= 1, 'Should detect BTHUSB Event-ID 49');
+  assert.ok(beforeAudit.score < 50, `Expected vulnerable initial security score, got ${beforeAudit.score}`);
+
+  const hardened = applySecurityHardening(initial, {
+    keySize: 16,
+    disableDiscoverable: true,
+    disableAdvertising: true,
+    disablePrepairing: true,
+    disableProximal: true,
+    dryRun: false,
+  });
+  const afterAudit = evaluateBluetoothSecurity(
+    hardened.nextState.securityPolicy,
+    hardened.nextState.eventLogs
+  );
+  assert.equal(afterAudit.score, 100);
+  assert.equal(afterAudit.grade, 'Gehärtet');
+  assert.equal(hardened.nextState.lastVerificationDiff?.afterSecurityScore, 100);
+
+  const compat = applySecurityHardening(initial, {
+    keySize: 7,
+    disableDiscoverable: true,
+    disableAdvertising: true,
+    disablePrepairing: true,
+    disableProximal: true,
+    dryRun: false,
+  });
+  const compatAudit = evaluateBluetoothSecurity(
+    compat.nextState.securityPolicy,
+    compat.nextState.eventLogs
+  );
+  assert.equal(compatAudit.score, 88);
+  assert.equal(compatAudit.grade, 'Solide');
+
+  const rolledBack = rollbackSecurityHardening(hardened.nextState, false);
+  assert.equal(rolledBack.nextState.securityPolicy.enableMinimumEncryptionKeySize, false);
+  assert.equal(rolledBack.nextState.securityPolicy.minimumEncryptionKeySize, 0);
+  assert.equal(rolledBack.nextState.securityPolicy.allowDiscoverableMode, true);
+});
+
+test('PowerShell Repair Script generator emits sanitized Modules 1-7 with UAC check, -DryRun, and -RollbackSecurity', () => {
+  const state = createScenarioState('default_issues');
+  const script = generateRepairPowerShellScript(state, {
+    includeModule1Ghosts: true,
+    includeModule2ComDb: true,
+    includeModule3AudioAndPairing: true,
+    includeModule4ProblemCodes: true,
+    includeModule5DriverStore: true,
+    includeModule6SecurityHardening: true,
+    keySize: 16,
+    disableHandsFreeConflict: true,
+    disableDiscoverable: true,
+    disableAdvertising: true,
+    disablePrepairing: true,
+    disableProximal: true,
+  });
+
+  assert.ok(script.includes('WindowsBuiltInRole]::Administrator'));
+  assert.ok(script.includes('[switch]$DryRun'));
+  assert.ok(script.includes('[switch]$RollbackSecurity'));
+  assert.ok(script.includes('Checkpoint-Computer'));
+  assert.ok(script.includes('SCOEnabled /t REG_DWORD /d 0 /f'));
+  assert.ok(script.includes('MinimumEncryptionKeySize'));
+  assert.ok(script.includes('oem42.inf'));
+  assert.equal(/\/delete-driver[^\r\n]*\/force/i.test(script), false, 'Script must never pass /force to pnputil /delete-driver');
+});
+
+test('exportAuditReport produces valid Markdown, JSON, and CSV audit reports', () => {
+  const state = createScenarioState('default_issues');
+  const md = exportAuditReport(state, 'markdown');
+  assert.ok(md.includes('BT-Sanitizer Pro'));
+  assert.ok(md.includes('NIST SP 800-121'));
+
+  const json = JSON.parse(exportAuditReport(state, 'json'));
+  assert.equal(json.tool, 'BT-Sanitizer Pro');
+  assert.ok(Array.isArray(json.devices));
+
+  const csv = exportAuditReport(state, 'csv');
+  assert.ok(csv.startsWith('Typ,Name,Instanz_oder_Port,Status,Problemcode,Hinweis'));
 });

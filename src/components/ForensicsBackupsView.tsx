@@ -1,5 +1,16 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 import { useMemo, useState } from 'react';
-import { Download, FileCode2, FileJson, Lock, ShieldCheck } from 'lucide-react';
+import {
+  Download,
+  FileCode2,
+  FileJson,
+  FolderOpen,
+  Lock,
+  ShieldCheck,
+} from 'lucide-react';
 import { BackupRecord, ConsoleLogEntry, EventLogEntry, RegistryNodeAudit } from '../engine/types';
 import { triggerTextDownload } from '../pythonSuite';
 
@@ -8,7 +19,10 @@ interface ForensicsBackupsViewProps {
   eventLogs: EventLogEntry[];
   backups: BackupRecord[];
   consoleLogs: ConsoleLogEntry[];
+  isElectronWindows: boolean;
   onCreateManualBackup: () => void;
+  onExportAuditReport: (format: 'markdown' | 'json' | 'csv') => void;
+  onOpenBackupsFolder?: () => void;
 }
 
 export function ForensicsBackupsView({
@@ -16,7 +30,10 @@ export function ForensicsBackupsView({
   eventLogs,
   backups,
   consoleLogs,
+  isElectronWindows,
   onCreateManualBackup,
+  onExportAuditReport,
+  onOpenBackupsFolder,
 }: ForensicsBackupsViewProps) {
   const [sourceFilter, setSourceFilter] = useState<string>('ALL');
 
@@ -25,21 +42,6 @@ export function ForensicsBackupsView({
       eventLogs.filter((e) => sourceFilter === 'ALL' || e.source === sourceFilter),
     [eventLogs, sourceFilter]
   );
-
-  const exportAuditJson = () => {
-    const payload = JSON.stringify(
-      {
-        exportedAt: new Date().toISOString(),
-        tool: 'BT-Sanitizer Pro',
-        registryAudits,
-        eventLogs,
-        consoleLogs,
-      },
-      null,
-      2
-    );
-    triggerTextDownload('bt-sanitizer-audit-log.json', payload, 'application/json');
-  };
 
   const exportAuditTxt = () => {
     const lines = [
@@ -70,7 +72,7 @@ export function ForensicsBackupsView({
       >
         <div>
           <h2 className="text-sm font-semibold text-[#E6ECF5]">
-            Registry-, BLE-Cache- & Audio-Endpunkt-Inspektor (Read-Only Audit)
+            Registry-, BLE-Cache- &amp; Audio-Endpunkt-Inspektor (Read-Only Audit)
           </h2>
           <p className="text-xs text-[#8B9BB6] mt-0.5">
             SYSTEM-geschützte Schlüssel (z. B. kryptografische Link-Keys) werden niemals unsicher manipuliert, sondern transparent ausgewiesen.
@@ -117,7 +119,7 @@ export function ForensicsBackupsView({
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-[#E6ECF5]">
-              Automatische Backups (.reg & JSON-Snapshots) & Audit-Export
+              Automatische Backups (.reg &amp; JSON-Snapshots) &amp; Audit-Export
             </h2>
             <p className="text-xs text-[#8B9BB6] mt-0.5">
               Jede Live-Bereinigung legt automatisch einen datierten Wiederherstellungsordner an.
@@ -133,13 +135,39 @@ export function ForensicsBackupsView({
               <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Snapshot jetzt erstellen</span>
             </button>
+            {isElectronWindows && onOpenBackupsFolder && (
+              <button
+                type="button"
+                onClick={onOpenBackupsFolder}
+                className="px-3 py-1.5 text-xs font-medium bg-[#161E2E] hover:bg-[#1F2C45] border border-[#26334B] text-[#DCE4F2] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Backup-Ordner öffnen</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={exportAuditJson}
+              onClick={() => onExportAuditReport('markdown')}
+              className="px-3 py-1.5 text-xs font-medium bg-[#161E2E] hover:bg-[#1F2C45] border border-[#26334B] text-[#DCE4F2] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Bericht (.md)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onExportAuditReport('json')}
               className="px-3 py-1.5 text-xs font-medium bg-[#161E2E] hover:bg-[#1F2C45] border border-[#26334B] text-[#DCE4F2] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <FileJson className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Audit-Log (.json)</span>
+              <span>Bericht (.json)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onExportAuditReport('csv')}
+              className="px-3 py-1.5 text-xs font-medium bg-[#161E2E] hover:bg-[#1F2C45] border border-[#26334B] text-[#DCE4F2] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Geräte (.csv)</span>
             </button>
             <button
               type="button"
@@ -147,7 +175,7 @@ export function ForensicsBackupsView({
               className="px-3 py-1.5 text-xs font-medium bg-[#161E2E] hover:bg-[#1F2C45] border border-[#26334B] text-[#DCE4F2] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Audit-Log (.txt)</span>
+              <span>Konsole (.txt)</span>
             </button>
           </div>
         </div>
@@ -228,7 +256,7 @@ export function ForensicsBackupsView({
         )}
       </section>
 
-      {/* Windows Event-Log Viewer (25 Bluetooth Events) */}
+      {/* Windows Event-Log Viewer (Bluetooth Events) */}
       <section
         aria-label="Windows-Ereignisprotokoll Bluetooth"
         className="bg-[#111723] border border-[#1E283B] rounded-lg p-5 space-y-4"
@@ -239,7 +267,7 @@ export function ForensicsBackupsView({
               Windows-Ereignisprotokoll (Letzte {eventLogs.length} Bluetooth-Ereignisse)
             </h2>
             <p className="text-xs text-[#8B9BB6] mt-0.5">
-              Quellen: BTHUSB, BTHPORT, BTHLE, DeviceSetupManager — inkl. Klartext-Erklärung.
+              Quellen: BTHUSB (inkl. Event-ID 49), BTHPORT, BTHLE, DeviceSetupManager — inkl. Klartext-Erklärung.
             </p>
           </div>
 

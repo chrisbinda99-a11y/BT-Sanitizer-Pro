@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 export const UI_STYLES_PY = `"""
 BT-Sanitizer Pro — Minimalistisches Fluent-Dark-Theme (QSS) für PySide6 / Qt6.
 """

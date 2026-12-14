@@ -41,7 +41,7 @@ jobs:
             "$($h.Hash.ToLowerInvariant())  $($f.Name)"
           }
           Set-Content -Path "dist_exe/SHA256SUMS.txt" -Value $lines -Encoding UTF8
-          foreach ($doc in @("LICENSE", "THIRD_PARTY_LICENSES.md", "PRIVACY.md", "README.md")) {
+          foreach ($doc in @("LICENSE", "THIRD_PARTY_LICENSES.md", "PRIVACY.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", "README.md")) {
             if (Test-Path "$doc") {
               Copy-Item -Path "$doc" -Destination "dist_exe/$doc" -Force
             }
@@ -57,5 +57,8 @@ jobs:
             dist_exe/LICENSE
             dist_exe/THIRD_PARTY_LICENSES.md
             dist_exe/PRIVACY.md
+            dist_exe/SECURITY.md
+            dist_exe/CONTRIBUTING.md
+            dist_exe/CHANGELOG.md
             dist_exe/README.md
           if-no-files-found: error

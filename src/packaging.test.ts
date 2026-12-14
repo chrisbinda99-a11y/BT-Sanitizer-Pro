@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,7 +14,7 @@ function readRootFile(relPath: string): string {
 }
 
 function walkFiles(dir: string): string[] {
-  const skip = new Set(['node_modules', 'dist', 'dist_exe', '.git', '.playwright-cli', '.aistudio']);
+  const skip = new Set(['node_modules', 'dist', 'dist_exe', '.git', '.playwright-cli', '.aistudio', 'backups']);
   const results: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (skip.has(entry.name)) continue;
@@ -24,13 +28,8 @@ function walkFiles(dir: string): string[] {
   return results;
 }
 
-test('electron/main.cjs enforces security-by-design and 3-line MIT-SPDX header', () => {
+test('electron/main.cjs, preload.cjs, and repairEngine.cjs enforce security-by-design without shell interpolation', () => {
   const mainCjs = readRootFile('electron/main.cjs');
-  const firstThree = mainCjs.split(/\r?\n/).slice(0, 3);
-  assert.equal(firstThree[0], '// SPDX-License-Identifier: MIT');
-  assert.equal(firstThree[1], '// Copyright (c) 2026 Tiktakticus');
-  assert.ok(firstThree[2].startsWith('// '));
-
   assert.ok(mainCjs.includes('contextIsolation: true'));
   assert.ok(mainCjs.includes('nodeIntegration: false'));
   assert.ok(mainCjs.includes('sandbox: true'));
@@ -41,11 +40,46 @@ test('electron/main.cjs enforces security-by-design and 3-line MIT-SPDX header',
   assert.ok(mainCjs.includes('minWidth: 960'));
   assert.ok(mainCjs.includes('minHeight: 680'));
   assert.ok(mainCjs.includes('autoHideMenuBar: true'));
+  assert.ok(mainCjs.includes("'bt:get-environment'"));
+  assert.ok(mainCjs.includes("'bt:scan-system'"));
+  assert.ok(mainCjs.includes("'bt:run-repair'"));
+  assert.ok(mainCjs.includes("'bt:rollback-security'"));
+  assert.ok(mainCjs.includes("'bt:open-backups-folder'"));
+
+  const preloadCjs = readRootFile('electron/preload.cjs');
+  assert.ok(preloadCjs.includes('contextBridge.exposeInMainWorld'));
+  assert.ok(preloadCjs.includes('btSanitizerElectron'));
+
+  const engineCjs = readRootFile('electron/repairEngine.cjs');
+  assert.ok(engineCjs.includes('execFile'));
+  assert.equal(engineCjs.includes('shell: true'), false);
+  assert.equal(engineCjs.includes("'/force'"), false);
+  assert.ok(engineCjs.includes('sanitizeInstanceId'));
+  assert.ok(engineCjs.includes('sanitizeOemInf'));
+  assert.ok(engineCjs.includes('sanitizeComPort'));
 });
 
-test('package.json electron-builder config and required bundled files are valid', () => {
+test('all .ts, .tsx, and .cjs files begin with the unified 3-line MIT-SPDX header', () => {
+  const files = walkFiles(ROOT).filter((f) => /\.(ts|tsx|cjs)$/.test(f));
+  const missing: string[] = [];
+  for (const file of files) {
+    const firstThree = fs.readFileSync(file, 'utf8').split(/\r?\n/).slice(0, 3);
+    if (
+      firstThree[0] !== '// SPDX-License-Identifier: MIT' ||
+      firstThree[1] !== '// Copyright (c) 2026 Tiktakticus' ||
+      firstThree[2] !== '// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro'
+    ) {
+      missing.push(path.relative(ROOT, file));
+    }
+  }
+  assert.deepEqual(missing, []);
+});
+
+test('package.json electron-builder config, THIRD_PARTY_LICENSES.md, and compliance docs are complete and synced', () => {
   const pkg = JSON.parse(readRootFile('package.json'));
   assert.equal(pkg.main, 'electron/main.cjs');
+  assert.equal(pkg.author, 'Tiktakticus');
+  assert.equal(pkg.license, 'MIT');
   assert.equal(pkg.scripts['build:exe'], 'npm run build && electron-builder --win portable --x64');
   assert.ok(pkg.devDependencies.electron);
   assert.ok(pkg.devDependencies['electron-builder']);
@@ -55,9 +89,32 @@ test('package.json electron-builder config and required bundled files are valid'
   assert.deepEqual(pkg.build.win.target, ['portable']);
   assert.equal(pkg.build.win.artifactName, '${productName}-v${version}-Windows-Portable.exe');
 
-  for (const requiredFile of ['electron/main.cjs', 'LICENSE', 'PRIVACY.md', 'THIRD_PARTY_LICENSES.md', 'README.md']) {
+  for (const requiredFile of [
+    'electron/**/*',
+    'LICENSE',
+    'PRIVACY.md',
+    'SECURITY.md',
+    'CONTRIBUTING.md',
+    'CHANGELOG.md',
+    'THIRD_PARTY_LICENSES.md',
+    'README.md',
+  ]) {
     assert.ok(pkg.build.files.includes(requiredFile), `package.json build.files missing ${requiredFile}`);
-    assert.ok(fs.existsSync(path.join(ROOT, requiredFile)), `Missing file ${requiredFile}`);
+    if (!requiredFile.includes('*')) {
+      assert.ok(fs.existsSync(path.join(ROOT, requiredFile)), `Missing file ${requiredFile}`);
+    }
+  }
+
+  const thirdParty = readRootFile('THIRD_PARTY_LICENSES.md');
+  const allPackages = [
+    ...Object.keys(pkg.dependencies ?? {}),
+    ...Object.keys(pkg.devDependencies ?? {}),
+  ];
+  for (const dep of allPackages) {
+    assert.ok(
+      thirdParty.includes(dep),
+      `THIRD_PARTY_LICENSES.md missing package ${dep}`
+    );
   }
 });
 
@@ -104,22 +161,25 @@ test('1_KLICK_EXE_BAUEN.bat, packaging/build_exe.ps1, vite.config.ts, .gitignore
 
   const gitignore = readRootFile('.gitignore');
   assert.ok(gitignore.includes('dist_exe/'));
-
-  const thirdParty = readRootFile('THIRD_PARTY_LICENSES.md');
-  assert.ok(thirdParty.toLowerCase().includes('electron'));
-  assert.ok(thirdParty.toLowerCase().includes('electron-builder'));
+  assert.ok(gitignore.includes('backups/'));
 });
 
-test('repository contains zero email addresses across all project files', () => {
+test('repository contains zero email addresses and zero real secrets across all project files', () => {
   const emailRegex = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  const secretRegex = /(AIza[0-9A-Za-z_-]{35}|ghp_[0-9A-Za-z]{36}|sk-[0-9A-Za-z]{32,})/;
   const files = walkFiles(ROOT).filter((f) => !f.endsWith('bun.lock') && !f.endsWith('package-lock.json'));
-  const hits: string[] = [];
+  const emailHits: string[] = [];
+  const secretHits: string[] = [];
   for (const file of files) {
     const content = fs.readFileSync(file, 'utf8');
     const matches = content.match(emailRegex);
     if (matches) {
-      hits.push(`${path.relative(ROOT, file)}: ${matches.join(', ')}`);
+      emailHits.push(`${path.relative(ROOT, file)}: ${matches.join(', ')}`);
+    }
+    if (secretRegex.test(content)) {
+      secretHits.push(path.relative(ROOT, file));
     }
   }
-  assert.deepEqual(hits, []);
+  assert.deepEqual(emailHits, []);
+  assert.deepEqual(secretHits, []);
 });

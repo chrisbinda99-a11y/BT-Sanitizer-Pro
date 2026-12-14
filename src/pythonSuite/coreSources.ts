@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 export const REQUIREMENTS_TXT = `PySide6>=6.7.0
 pyinstaller>=6.10.0
 `;

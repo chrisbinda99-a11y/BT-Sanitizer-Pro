@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tiktakticus
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
+
 import {
   BluetoothDevice,
   ComPortEntry,
@@ -50,6 +54,15 @@ function buildComPortEntries(
 }
 
 const BASE_EVENT_LOGS: EventLogEntry[] = [
+  {
+    id: 9026,
+    timestamp: '2026-12-13 09:40:05',
+    source: 'BTHUSB',
+    eventId: 49,
+    level: 'Warnung',
+    message: 'Verbindungsversuch mit zu kurzer Verschlüsselungsschlüssellänge (KNOB-Downgrade-Muster) durch BTHUSB-Treiber abgelehnt.',
+    plainExplanation: 'BTHUSB Event-ID 49 zeigt an, dass ein Gerät eine schwache Entropie (< 7/16 Byte) erzwingen wollte. NIST-Hardening (MinimumEncryptionKeySize = 16) schützt dauerhaft.',
+  },
   {
     id: 9025,
     timestamp: '2026-12-13 09:38:14',
@@ -386,6 +399,17 @@ export function createScenarioState(scenarioId: DiagnosticScenarioId): SystemSta
           output: 'Kein Bluetooth-Host-Controller erkannt. Hinweis: Prozess läuft ohne UAC-Elevation (Administratorrechte fehlen); Computerschutz (Systemwiederherstellung) ist deaktiviert.',
         },
       ],
+      securityPolicy: {
+        enableMinimumEncryptionKeySize: false,
+        minimumEncryptionKeySize: 0,
+        allowDiscoverableMode: true,
+        allowAdvertising: true,
+        allowPrepairing: true,
+        allowPromptedProximalConnections: true,
+        usbSelectiveSuspendOptimized: false,
+        handsFreeScoDisabled: false,
+      },
+      lastVerificationDiff: null,
     };
   }
 
@@ -1159,5 +1183,17 @@ export function createScenarioState(scenarioId: DiagnosticScenarioId): SystemSta
     eventLogs: BASE_EVENT_LOGS,
     backups: [],
     consoleLogs: initialConsole,
+    securityPolicy: {
+      enableMinimumEncryptionKeySize: false,
+      minimumEncryptionKeySize: 0,
+      allowDiscoverableMode: true,
+      allowAdvertising: true,
+      allowPrepairing: true,
+      allowPromptedProximalConnections: true,
+      usbSelectiveSuspendOptimized: false,
+      handsFreeScoDisabled: false,
+    },
+    lastVerificationDiff: null,
   };
 }
+

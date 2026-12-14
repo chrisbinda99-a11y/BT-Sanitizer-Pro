@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Tiktakticus
-// BT-Sanitizer Pro — Sichere Electron-Desktop-Hülle
+// https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
 
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, shell } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const pkg = require('../package.json');
+const {
+  checkIsAdmin,
+  resolveBackupsRoot,
+  rollbackSecurity,
+  runRepair,
+  scanWindowsSystem,
+} = require('./repairEngine.cjs');
 
 const APP_TITLE =
   (pkg.build && pkg.build.productName) || pkg.productName || pkg.name || 'BT-Sanitizer Pro';
@@ -17,6 +24,46 @@ function isSafeExternalHttpsUrl(rawUrl) {
   } catch {
     return false;
   }
+}
+
+function getRuntimeBaseDir() {
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    return process.env.PORTABLE_EXECUTABLE_DIR;
+  }
+  if (app.isPackaged) {
+    return path.dirname(app.getPath('exe'));
+  }
+  return path.resolve(__dirname, '..');
+}
+
+function registerIpcHandlers() {
+  ipcMain.handle('bt:get-environment', async () => {
+    const isAdmin = await checkIsAdmin();
+    return {
+      isElectron: true,
+      platform: process.platform,
+      isWindows: process.platform === 'win32',
+      isAdmin,
+      appVersion: pkg.version || '1.0.0',
+      backupsPath: resolveBackupsRoot(getRuntimeBaseDir()),
+    };
+  });
+
+  ipcMain.handle('bt:scan-system', async () => scanWindowsSystem());
+
+  ipcMain.handle('bt:run-repair', async (_event, request) =>
+    runRepair(getRuntimeBaseDir(), request)
+  );
+
+  ipcMain.handle('bt:rollback-security', async (_event, options) =>
+    rollbackSecurity(getRuntimeBaseDir(), options)
+  );
+
+  ipcMain.handle('bt:open-backups-folder', async () => {
+    const dir = resolveBackupsRoot(getRuntimeBaseDir());
+    const err = await shell.openPath(dir);
+    return { ok: !err, path: dir, error: err || null };
+  });
 }
 
 function createMainWindow() {
@@ -32,6 +79,7 @@ function createMainWindow() {
     autoHideMenuBar: true,
     backgroundColor: '#0B0F17',
     webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -61,6 +109,7 @@ function createMainWindow() {
 }
 
 app.whenReady().then(() => {
+  registerIpcHandlers();
   createMainWindow();
 
   app.on('activate', () => {
