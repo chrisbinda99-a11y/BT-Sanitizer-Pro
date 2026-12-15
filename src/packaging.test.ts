@@ -52,6 +52,7 @@ test('electron/main.cjs, preload.cjs, and repairEngine.cjs enforce security-by-d
   assert.ok(mainCjs.includes("'bt:uninstall-cleanup'"));
   assert.ok(mainCjs.includes('requestSingleInstanceLock'));
   assert.ok(mainCjs.includes('new Tray'));
+  assert.equal(mainCjs.includes('getRuntimeBaseDir'), false, 'electron/main.cjs must never divert backups/logs to <exe-dir>');
 
   const preloadCjs = readRootFile('electron/preload.cjs');
   assert.ok(preloadCjs.includes('contextBridge.exposeInMainWorld'));
@@ -77,6 +78,15 @@ test('electron/main.cjs, preload.cjs, and repairEngine.cjs enforce security-by-d
   assert.ok(engineCjs.includes('sanitizeComPort'));
   assert.ok(engineCjs.includes('runAutoFixAll'));
   assert.ok(engineCjs.includes('disable_usb_selective_suspend'));
+  assert.ok(engineCjs.includes('BT_AUDIO_SERVICE_ORDER'));
+  assert.ok(engineCjs.includes('BthAvctpSvc'));
+  assert.ok(engineCjs.includes('WaitForStatus'));
+  assert.ok(engineCjs.includes('StopPending'));
+  assert.ok(engineCjs.includes('requiresSystemBackup'));
+  assert.ok(engineCjs.includes('Kein Registry-Eingriff — Backup übersprungen'));
+  assert.ok(engineCjs.includes('PNP_SETTLE_DELAY_MS'));
+  assert.ok(engineCjs.includes('runConvergencePasses'));
+  assert.ok(engineCjs.includes('diagnoseRemainingIssues'));
 
   const appTsx = readRootFile('src/App.tsx');
   assert.ok(appTsx.includes('useState<boolean>(false)'), 'dryRun must default to false (Live-Modus)');
@@ -105,7 +115,7 @@ test('package.json electron-builder config, THIRD_PARTY_LICENSES.md, and complia
   assert.equal(pkg.main, 'electron/main.cjs');
   assert.equal(pkg.author, 'Tiktakticus');
   assert.equal(pkg.license, 'MIT');
-  assert.equal(pkg.scripts['build:exe'], 'npm run build && electron-builder --win portable --x64');
+  assert.equal(pkg.scripts['build:exe'], 'npm run build -- --base=./ && electron-builder --win portable --x64');
   assert.ok(pkg.devDependencies.electron);
   assert.ok(pkg.devDependencies['electron-builder']);
   assert.equal(pkg.build.appId, `io.github.chrisbinda99-a11y.${pkg.name}`);
@@ -196,9 +206,22 @@ test('1_KLICK_EXE_BAUEN.bat, packaging/build_exe.ps1, vite.config.ts, .gitignore
   assert.ok(ps1.includes('explorer.exe'));
 
   const viteCfg = readRootFile('vite.config.ts');
-  assert.ok(viteCfg.includes("base: './'"));
+  assert.ok(viteCfg.includes("'/BT-Sanitizer-Pro/'"));
   assert.equal(viteCfg.includes('__dirname'), false);
   assert.ok(viteCfg.includes('import.meta.dirname'));
+
+  const deployYml = readRootFile('.github/workflows/deploy.yml');
+  assert.ok(deployYml.includes('contents: read'));
+  assert.ok(deployYml.includes('pages: write'));
+  assert.ok(deployYml.includes('id-token: write'));
+  assert.ok(deployYml.includes('group: "pages"'));
+  assert.ok(deployYml.includes('cancel-in-progress: false'));
+  assert.ok(deployYml.includes('actions/configure-pages@v5'));
+  assert.ok(deployYml.includes('actions/upload-pages-artifact@v3'));
+  assert.ok(deployYml.includes('path: ./dist'));
+  assert.ok(deployYml.includes('name: github-pages'));
+  assert.ok(deployYml.includes('url: ${{ steps.deployment.outputs.page_url }}'));
+  assert.ok(deployYml.includes('actions/deploy-pages@v4'));
 
   const ciYml = readRootFile('.github/workflows/ci-and-pages.yml');
   assert.ok(ciYml.includes("node-version: '22'"));

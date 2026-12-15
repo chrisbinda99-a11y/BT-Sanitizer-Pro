@@ -665,6 +665,7 @@ class BluetoothForensicScanner:
     def scan_services(self) -> list[ServiceStatusEntry]:
         targets = [
             ("bthserv", "Bluetooth-Unterstützungsdienst"),
+            ("BthAvctpSvc", "AVCTP-Dienst (AVRCP/A2DP-Steuerung)"),
             ("BTAGService", "Bluetooth-Audio-Gateway-Dienst"),
             ("DeviceAssociationService", "Gerätezuordnungsdienst (DAF)"),
             ("Audiosrv", "Windows-Audio"),
@@ -898,7 +899,8 @@ import os
 from pathlib import Path
 import shutil
 import sys
-from typing import Any, Iterable
+import time
+from typing import Any, Callable, Iterable
 
 from core.models import BluetoothDevice, ComPortInfo, DeviceStatus, ScanReport
 from core.scanner import LogCallback, is_user_admin, run_hidden
@@ -911,6 +913,10 @@ else:
 POLICY_REG_SUBKEY = r"SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth"
 POLICY_REG_FULL = f"HKLM\\\\{POLICY_REG_SUBKEY}"
 TASK_NAME = "SanizerAutoGuard"
+BT_AUDIO_SERVICE_ORDER = ("bthserv", "BthAvctpSvc", "BTAGService")
+SERVICE_WAIT_TIMEOUT_SEC = 10
+PNP_SETTLE_DELAY_SEC = 3.0
+MAX_CONVERGENCE_PASSES = 3
 
 
 def resolve_sanizer_data_root() -> Path:
@@ -1082,13 +1088,35 @@ class PrecisionSanitizerEngine:
                 run_hidden(cmd, self._log)
         return len(changes)
 
-    def evaluate_decide_act(self, report: ScanReport, unlocked_ids: set[str], dry_run: bool = False) -> dict[str, Any]:
-        """3-Stufen Auto-Engine: Assess -> Classify [SAFE_AUTO / WARN_MANUAL / KEEP] -> Execute SAFE_AUTO."""
-        has_event48 = any(e.source == "BTHUSB" and e.event_id == 48 for e in report.event_logs)
-        safe_ghosts = [d for d in report.devices if d.status == DeviceStatus.GHOST and not d.is_present and not d.is_paired]
-        orphan_ports = [c for c in report.com_ports if c.is_orphaned_blocked and not c.is_active_serialcomm and c.port_number > 2]
-        warn_drivers = [drv for drv in report.drivers if drv.is_outdated_duplicate and not drv.in_use]
-        actual_pol = self.read_current_bt_policies()
+    def diagnose_remaining_issues(self, report: ScanReport) -> list[str]:
+        """Explizite Diagnose fuer jeden Score < 100 % (keine Black-Box)."""
+        reasons: list[str] = []
+        if not report.has_bluetooth_adapter:
+            reasons.append("Kein aktiver Bluetooth-Host-Controller erkannt.")
+            return reasons
+        for svc in report.services:
+            if svc.state != "RUNNING":
+                reasons.append(f"Dienst '{svc.name}' nicht aktiv: Status={svc.state}, StartType={svc.start_type}.")
+        for dev in report.devices:
+            if dev.is_orphan_audio or (dev.status == DeviceStatus.GHOST and dev.device_class in ("AudioEndpoint", "MEDIA")):
+                reasons.append(f"Verwaister Audio-Handle (A2DP/HFP): '{dev.friendly_name}' [InstanceId={dev.instance_id}, Code={dev.problem_code}].")
+            elif dev.status == DeviceStatus.GHOST:
+                reasons.append(f"Verwaiste PnP-Instanz: '{dev.friendly_name}' [InstanceId={dev.instance_id}, Code={dev.problem_code}].")
+            elif dev.problem_code not in (0, 45):
+                reasons.append(f"PnP-Geraetefehler: '{dev.friendly_name}' [InstanceId={dev.instance_id}, ProblemCode={dev.problem_code}].")
+        orphan_ports = [c.port_name for c in report.com_ports if c.is_orphaned_blocked and not c.is_active_serialcomm and c.port_number > 2]
+        if orphan_ports:
+            reasons.append(f"Blockierte ComDB-Ports: {', '.join(orphan_ports)}.")
+        return reasons
+
+    def evaluate_decide_act(
+        self,
+        report: ScanReport,
+        unlocked_ids: set[str],
+        dry_run: bool = False,
+        rescan_fn: Callable[[], ScanReport] | None = None,
+    ) -> dict[str, Any]:
+        """3-Stufen Auto-Engine mit deterministischer BT-Audio-Dienstreihenfolge, 3s Settle-Phase & max. 3 Konvergenz-Durchlaeufen."""
         desired_pol = {
             "EnableMinimumEncryptionKeySize": 1,
             "MinimumEncryptionKeySize": 16,
@@ -1097,30 +1125,95 @@ class PrecisionSanitizerEngine:
             "AllowPrepairing": 0,
             "AllowPromptedProximalConnections": 0,
         }
-        policy_diff = [] if has_event48 else [k for k, v in desired_pol.items() if actual_pol.get(k) != v]
 
-        if not safe_ghosts and not orphan_ports and not policy_diff:
+        def assess(rep: ScanReport) -> tuple[bool, list[BluetoothDevice], list[ComPortInfo], list[str], list[str], list[Any]]:
+            ev48 = any(e.source == "BTHUSB" and e.event_id == 48 for e in rep.event_logs)
+            ghosts = [d for d in rep.devices if d.status == DeviceStatus.GHOST and not d.is_present and not d.is_paired]
+            ports = [c for c in rep.com_ports if c.is_orphaned_blocked and not c.is_active_serialcomm and c.port_number > 2]
+            stopped_svcs = [s.name for s in rep.services if s.state != "RUNNING"]
+            warn_drvs = [drv for drv in rep.drivers if drv.is_outdated_duplicate and not drv.in_use]
+            actual_p = self.read_current_bt_policies()
+            p_diff = [] if ev48 else [k for k, v in desired_pol.items() if actual_p.get(k) != v]
+            return ev48, ghosts, ports, stopped_svcs, p_diff, warn_drvs
+
+        has_event48, safe_ghosts, orphan_ports, stopped_svcs, policy_diff, warn_drivers = assess(report)
+        if not safe_ghosts and not orphan_ports and not stopped_svcs and not policy_diff:
             status = "warn" if (has_event48 or warn_drivers) else "optimal"
             if self._log:
                 self._log("EvaluateDecideAct", 0, "System optimal — 0 Aenderungen erforderlich (kein Backup erstellt).")
             return {
                 "status": status,
                 "changed": 0,
+                "passes": 0,
                 "warn_manual": len(warn_drivers) + (1 if has_event48 else 0),
+                "diagnostics": self.diagnose_remaining_issues(report) if report.health_score < 100 else [],
                 "message": "System optimal — keine automatischen Aenderungen erforderlich.",
             }
 
-        removed = 0
-        if safe_ghosts:
-            removed, _ = self.remove_pnp_devices(safe_ghosts, unlocked_ids, report, dry_run=dry_run)
-        freed = self.release_orphaned_com_ports(orphan_ports, report.comdb_raw, report, dry_run=dry_run) if orphan_ports else []
-        pol_changed = self.enforce_bt_policies_idempotent(report, key_size=16, dry_run=dry_run) if policy_diff else 0
-        total_changed = removed + len(freed) + pol_changed
+        cur_report = report
+        total_removed = 0
+        total_freed = 0
+        total_pol = 0
+        passes_executed = 0
+        stalled = False
+
+        for pass_num in range(1, MAX_CONVERGENCE_PASSES + 1):
+            has_event48, safe_ghosts, orphan_ports, stopped_svcs, policy_diff, warn_drivers = assess(cur_report)
+            open_before = len(safe_ghosts) + len(orphan_ports) + len(stopped_svcs) + len(policy_diff)
+            if open_before == 0:
+                break
+
+            passes_executed = pass_num
+            needs_backup = bool(safe_ghosts or orphan_ports or policy_diff)
+            if pass_num == 1:
+                if needs_backup:
+                    self.backup_mgr.create_snapshot(cur_report, "Auto-Engine-SafeAuto", dry_run=dry_run)
+                elif self._log:
+                    self._log("BackupGuard.check()", 0, "[INFO] Kein Registry-Eingriff — Backup übersprungen")
+
+            if safe_ghosts:
+                rem, _ = self.remove_pnp_devices(safe_ghosts, unlocked_ids, cur_report, dry_run=dry_run, create_backup=False)
+                total_removed += rem
+            if orphan_ports:
+                freed = self.release_orphaned_com_ports(orphan_ports, cur_report.comdb_raw, cur_report, dry_run=dry_run, create_backup=False)
+                total_freed += len(freed)
+            if stopped_svcs or safe_ghosts:
+                self.restart_service_sequence(list(BT_AUDIO_SERVICE_ORDER) + ["DeviceAssociationService", "Audiosrv"], dry_run=dry_run)
+            if policy_diff:
+                total_pol += self.enforce_bt_policies_idempotent(cur_report, key_size=16, dry_run=dry_run)
+
+            if dry_run or rescan_fn is None:
+                break
+
+            cur_report = rescan_fn()
+            _, rem_g, rem_p, rem_s, rem_pol, _ = assess(cur_report)
+            open_after = len(rem_g) + len(rem_p) + len(rem_s) + len(rem_pol)
+            if open_after == 0 and cur_report.health_score >= 100:
+                break
+            if open_after >= open_before:
+                stalled = True
+                if self._log:
+                    self._log(
+                        f"ConvergenceStallBreaker(Pass {pass_num}/{MAX_CONVERGENCE_PASSES})",
+                        1,
+                        f"Abbruch: Offene Punkte sanken nicht ({open_before} -> {open_after}).",
+                    )
+                break
+
+        diagnostics = self.diagnose_remaining_issues(cur_report) if cur_report.health_score < 100 else []
+        for diag in diagnostics:
+            if self._log:
+                self._log("HealthDiagnostics(<100%)", 1, diag)
+
+        total_changed = total_removed + total_freed + total_pol
         return {
-            "status": "warn" if (has_event48 or warn_drivers) else "cleaned",
+            "status": "warn" if (has_event48 or warn_drivers or stalled or diagnostics) else "cleaned",
             "changed": total_changed,
+            "passes": passes_executed,
+            "stalled": stalled,
+            "diagnostics": diagnostics,
             "warn_manual": len(warn_drivers) + (1 if has_event48 else 0),
-            "message": f"Auto-Engine: {removed} Ghosts, {len(freed)} COM-Ports, {pol_changed} Policies optimiert.",
+            "message": f"Auto-Engine ({passes_executed} Durchlauf): {total_removed} Ghosts, {total_freed} COM-Ports, {total_pol} Policies optimiert.",
         }
 
     def remove_pnp_devices(
@@ -1129,6 +1222,7 @@ class PrecisionSanitizerEngine:
         unlocked_ids: set[str],
         report: ScanReport,
         dry_run: bool = False,
+        create_backup: bool = True,
     ) -> tuple[int, int]:
         dev_list = list(devices)
         if not dev_list:
@@ -1136,7 +1230,8 @@ class PrecisionSanitizerEngine:
         if not dry_run and not is_user_admin():
             raise PermissionError("Administratorrechte (UAC) erforderlich für PnP-Entfernung.")
 
-        self.backup_mgr.create_snapshot(report, "PnP-Ghost-Bereinigung", dry_run=dry_run)
+        if create_backup:
+            self.backup_mgr.create_snapshot(report, "PnP-Ghost-Bereinigung", dry_run=dry_run)
         removed = 0
         skipped_protected = 0
 
@@ -1163,6 +1258,7 @@ class PrecisionSanitizerEngine:
         comdb_raw: bytes,
         report: ScanReport,
         dry_run: bool = False,
+        create_backup: bool = True,
     ) -> list[int]:
         targets = [p for p in com_ports if p.port_number > 2 and not p.is_active_serialcomm and p.is_orphaned_blocked]
         if not targets:
@@ -1170,7 +1266,8 @@ class PrecisionSanitizerEngine:
         if not dry_run and not is_user_admin():
             raise PermissionError("Administratorrechte (UAC) erforderlich für ComDB-Schreibzugriff.")
 
-        self.backup_mgr.create_snapshot(report, "ComDB-COM-Port-Freigabe", dry_run=dry_run)
+        if create_backup:
+            self.backup_mgr.create_snapshot(report, "ComDB-COM-Port-Freigabe", dry_run=dry_run)
         mask = bytearray(comdb_raw if len(comdb_raw) >= 32 else comdb_raw + bytes(32 - len(comdb_raw)))
         freed: list[int] = []
 
@@ -1201,12 +1298,38 @@ class PrecisionSanitizerEngine:
         return freed
 
     def restart_service_sequence(self, service_names: list[str], dry_run: bool = False) -> None:
-        for svc in service_names:
-            if not dry_run:
-                run_hidden(["sc.exe", "stop", svc], self._log)
-        for svc in reversed(service_names):
-            if not dry_run:
-                run_hidden(["sc.exe", "start", svc], self._log)
+        """Deterministische Startreihenfolge (1) bthserv -> 2) BthAvctpSvc -> 3) BTAGService mit WaitForStatus('Running', 10s) + 3s Settle-Phase."""
+        rank = {name: idx for idx, name in enumerate(("bthserv", "BthAvctpSvc", "BTAGService", "DeviceAssociationService", "Audiosrv"))}
+        ordered = sorted(dict.fromkeys(service_names), key=lambda n: rank.get(n, 99))
+        for svc in ordered:
+            if dry_run:
+                if self._log:
+                    self._log(f"[DRY-RUN] Start-Service {svc} + WaitForStatus('Running', {SERVICE_WAIT_TIMEOUT_SEC}s)", 0, "Simuliert")
+                continue
+            ps = (
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; "
+                f"$svc = Get-Service -Name '{svc}' -ErrorAction SilentlyContinue; "
+                "if ($null -eq $svc) { exit 0 }; "
+                f"if ($svc.StartType -eq [System.ServiceProcess.ServiceStartMode]::Disabled) {{ Set-Service -Name '{svc}' -StartupType Manual -ErrorAction SilentlyContinue }}; "
+                "if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) { "
+                f"Stop-Service -Name '{svc}' -Force -ErrorAction SilentlyContinue; "
+                f"try {{ $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds({SERVICE_WAIT_TIMEOUT_SEC})) }} catch {{}}; $svc.Refresh() }}; "
+                "if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) { "
+                "try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(5)) } catch {}; $svc.Refresh() }; "
+                "if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) { "
+                f"$cim = Get-CimInstance Win32_Service -Filter \"Name='{svc}'\" -ErrorAction SilentlyContinue; "
+                "$svcPid = if ($cim) { [int]$cim.ProcessId } else { 0 }; "
+                "$shared = if ($svcPid -gt 0) { @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { [int]$_.ProcessId -eq $svcPid }) } else { @() }; "
+                "if ($svcPid -gt 0 -and $shared.Count -eq 1) { Stop-Process -Id $svcPid -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 1500; try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(5)) } catch {}; $svc.Refresh() } "
+                f"elseif ($svcPid -gt 0 -and $shared.Count -gt 1) {{ Write-Output '[WARN_MANUAL] {svc} hängt in geteiltem svchost — Neustart erforderlich'; exit 0 }} }}; "
+                f"Start-Service -Name '{svc}' -ErrorAction SilentlyContinue; $svc.Refresh(); "
+                f"$svc.WaitForStatus('Running', [TimeSpan]::FromSeconds({SERVICE_WAIT_TIMEOUT_SEC}))"
+            )
+            run_hidden(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps], self._log, timeout=35)
+        if not dry_run and ordered:
+            if self._log:
+                self._log(f"time.sleep({PNP_SETTLE_DELAY_SEC})", 0, "PnP- & A2DP/AVRCP/HFP-Handle-Settle-Phase vor Re-Scan.")
+            time.sleep(PNP_SETTLE_DELAY_SEC)
 
     def remove_outdated_driver(self, published_name: str, in_use: bool, dry_run: bool = False) -> bool:
         if in_use:

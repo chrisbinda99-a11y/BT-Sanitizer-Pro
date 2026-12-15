@@ -118,6 +118,7 @@ export function extractMacFromInstanceId(instanceId: string, deviceClass: Device
 function normalizeServiceState(rawStatus?: string): ServiceRunState {
   const upper = String(rawStatus ?? '').toUpperCase();
   if (upper === 'RUNNING') return 'RUNNING';
+  if (upper === 'STOPPENDING' || upper === 'STOP_PENDING') return 'STOP_PENDING';
   if (upper === 'PAUSED') return 'PAUSED';
   if (upper === 'STOPPED') return 'STOPPED';
   return 'ERROR';
@@ -167,9 +168,15 @@ const SERVICE_META: Record<
     criticalForPairing: true,
     criticalForAudio: true,
   },
+  BthAvctpSvc: {
+    displayName: 'AVCTP-Dienst (AVRCP/A2DP-Steuerung)',
+    description: 'Audio/Video Control Transport Protocol für A2DP-/AVRCP-Mediensteuerung und Audio-Profilsynchronisation.',
+    criticalForPairing: false,
+    criticalForAudio: true,
+  },
   BTAGService: {
     displayName: 'Bluetooth-Audio-Gateway-Dienst',
-    description: 'Steuert A2DP-Stereo-, AVRCP- und Hands-Free-Audio-Verbindungen.',
+    description: 'Steuert Hands-Free (HFP) und Bluetooth-Audio-Gateway-Verbindungen unter Windows.',
     criticalForPairing: false,
     criticalForAudio: true,
   },

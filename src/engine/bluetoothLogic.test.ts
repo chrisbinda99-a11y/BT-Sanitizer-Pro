@@ -4,21 +4,28 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
 import {
   applySecurityHardening,
   applyTroubleshooterFix,
   assessSystemState,
+  BT_AUDIO_SERVICE_SEQUENCE,
   buildTroubleshooterPlan,
   calculateHealthIndex,
   canCleanDevice,
   clearComDbBits,
   computePolicyChanges,
+  diagnoseHealthDeficits,
   evaluateBluetoothSecurity,
   executeAutoFixChain,
   executeCleanup,
   exportAuditReport,
   filterDevices,
+  MAX_CONVERGENCE_PASSES,
   parseComDbBitmask,
+  PNP_SETTLE_DELAY_MS,
   removeDriverPackage,
   rollbackSecurityHardening,
   sanitizeComPortNumber,
@@ -28,6 +35,9 @@ import {
 import { createScenarioState } from './seedData';
 import { mapWindowsScanToSystemState } from './windowsLiveMapper';
 import { generateRepairPowerShellScript } from '../utils/repairScriptGenerator';
+
+const requireCjs = createRequire(import.meta.url);
+const repairEngine = requireCjs('../../electron/repairEngine.cjs');
 
 test('parseComDbBitmask & clearComDbBits accurately handle COM1..COM256 bits and protect active ports', () => {
   const state = createScenarioState('default_issues');
@@ -498,4 +508,421 @@ test('exportAuditReport produces valid Markdown, JSON, and CSV audit reports', (
   const csv = exportAuditReport(state, 'csv');
   assert.ok(csv.startsWith('Typ,Name,Instanz_oder_Port,Status,Problemcode,Hinweis'));
 });
+
+test('Fix 1-4 (TypeScript engine + PS1 script): deterministic bthserv -> BthAvctpSvc -> BTAGService order, WaitForStatus(10s), 3000ms settle, bounded retries, stall-breaker, and <100% diagnostics', () => {
+  assert.deepEqual([...BT_AUDIO_SERVICE_SEQUENCE], ['bthserv', 'BthAvctpSvc', 'BTAGService']);
+  assert.equal(PNP_SETTLE_DELAY_MS, 3000);
+  assert.equal(MAX_CONVERGENCE_PASSES, 3);
+
+  // Heavy fragmentation has stopped BthAvctpSvc & BTAGService plus orphaned A2DP/HFP handles
+  const heavy = createScenarioState('heavy_fragmentation');
+  const deficitsBefore = diagnoseHealthDeficits(heavy);
+  assert.ok(deficitsBefore.some((d) => d.includes('BthAvctpSvc') && d.includes('STOPPED')));
+  assert.ok(deficitsBefore.some((d) => d.includes('BTAGService') && d.includes('STOPPED')));
+  assert.ok(deficitsBefore.some((d) => d.includes('Verwaister Audio-Handle')));
+
+  const assessment = assessSystemState(heavy);
+  assert.deepEqual(assessment.safeAutoServices, ['BthAvctpSvc', 'BTAGService']);
+
+  // 1-click Auto-Fix converges heavy_fragmentation to 100/100 in 1 pass with deterministic wait + settle logs
+  const res = executeAutoFixChain(heavy, { keySize: 16, dryRun: false });
+  assert.equal(res.diff?.afterHealthScore, 100);
+  assert.equal(res.convergedToOptimal, true);
+  assert.equal(res.stalled, false);
+  assert.equal(res.remainingDiagnostics.length, 0);
+  assert.equal(res.nextState.backups.length, 1);
+
+  const svcLogIdxBth = res.nextState.consoleLogs.findIndex((l) =>
+    l.command.includes('Start-Service bthserv') && l.command.includes("WaitForStatus('Running'")
+  );
+  const svcLogIdxAvctp = res.nextState.consoleLogs.findIndex((l) =>
+    l.command.includes('Start-Service BthAvctpSvc') && l.command.includes("WaitForStatus('Running'")
+  );
+  const svcLogIdxBtag = res.nextState.consoleLogs.findIndex((l) =>
+    l.command.includes('Start-Service BTAGService') && l.command.includes("WaitForStatus('Running'")
+  );
+  const settleIdx = res.nextState.consoleLogs.findIndex((l) =>
+    l.command.includes('Start-Sleep -Milliseconds 3000')
+  );
+  assert.ok(svcLogIdxBth >= 0 && svcLogIdxAvctp > svcLogIdxBth && svcLogIdxBtag > svcLogIdxAvctp);
+  assert.ok(settleIdx > svcLogIdxBtag, '3000ms settle pause must happen after deterministic service startup');
+
+  // Multi-pass convergence (Pass 1 leaves lingering stopped BTAGService -> Pass 2 resolves -> 2 passes, 1 backup)
+  const twoPassRes = executeAutoFixChain(heavy, {
+    keySize: 16,
+    dryRun: false,
+    onPassVerify: (afterState, pass) => {
+      if (pass === 1) {
+        return {
+          ...afterState,
+          services: afterState.services.map((s) =>
+            s.name === 'BTAGService' ? { ...s, state: 'STOPPED', pid: null } : s
+          ),
+        };
+      }
+      return afterState;
+    },
+  });
+  assert.equal(twoPassRes.passesExecuted, 2);
+  assert.equal(twoPassRes.convergedToOptimal, true);
+  assert.equal(twoPassRes.stalled, false);
+  assert.equal(twoPassRes.nextState.backups.length, 1, 'Retries must NOT create redundant backups');
+
+  // Hard Stall-Breaker: if BTAGService remains permanently stuck across passes, stops early & logs exact blocker
+  const onlyBtagStopped = {
+    ...res.nextState,
+    services: res.nextState.services.map((s) =>
+      s.name === 'BTAGService' ? { ...s, state: 'STOPPED' as const, pid: null } : s
+    ),
+  };
+  const stalledRes = executeAutoFixChain(onlyBtagStopped, {
+    keySize: 16,
+    dryRun: false,
+    onPassVerify: (afterState) => ({
+      ...afterState,
+      services: afterState.services.map((s) =>
+        s.name === 'BTAGService' ? { ...s, state: 'STOPPED' as const, pid: null } : s
+      ),
+    }),
+  });
+  assert.equal(stalledRes.stalled, true);
+  assert.equal(stalledRes.passesExecuted, 1, 'Stall-breaker must stop immediately when open count does not drop');
+  assert.ok(
+    stalledRes.remainingDiagnostics.some((d) => d.includes('BTAGService') && d.includes('STOPPED')),
+    'Must explicitly diagnose blocking BTAGService when score < 100'
+  );
+
+  // PowerShell script must enforce bthserv -> BthAvctpSvc -> BTAGService, WaitForStatus, and 3000ms settle
+  const ps1 = generateRepairPowerShellScript(heavy);
+  assert.ok(ps1.includes("@('bthserv', 'BthAvctpSvc', 'BTAGService', 'DeviceAssociationService', 'Audiosrv')"));
+  assert.ok(ps1.includes("WaitForStatus('Running', [TimeSpan]::FromSeconds(10))"));
+  assert.ok(ps1.includes('Start-Sleep -Milliseconds 3000'));
+});
+
+test('Fix 1-4 (Electron repairEngine.cjs): deterministic service wait script, settle action, bounded convergence passes, and stall-breaker', async () => {
+  assert.deepEqual(repairEngine.BT_AUDIO_SERVICE_ORDER, ['bthserv', 'BthAvctpSvc', 'BTAGService']);
+  assert.equal(repairEngine.PNP_SETTLE_DELAY_MS, 3000);
+  assert.equal(repairEngine.MAX_CONVERGENCE_PASSES, 3);
+  assert.equal(repairEngine.SERVICE_WAIT_TIMEOUT_SEC, 10);
+
+  // Fix 1: Verify PowerShell deterministic start script waits actively for Running with 10s timeout
+  const psScript = repairEngine.buildDeterministicServiceStartScript('BTAGService', true, 10);
+  assert.ok(psScript.includes("WaitForStatus('Running', $timeout)"));
+  assert.ok(psScript.includes('[TimeSpan]::FromSeconds(10)'));
+  assert.ok(psScript.includes("WaitForStatus('Stopped', $timeout)"));
+
+  // Helper to build synthetic scan payloads
+  const makeScan = (opts: {
+    ghosts?: { friendlyName: string; instanceId: string; deviceClass?: string }[];
+    services?: { name: string; status: string; startType?: string }[];
+    policyOptimal?: boolean;
+  }) => ({
+    supported: true,
+    isAdmin: true,
+    timestamp: '10:00:00',
+    scanData: {
+      pnp: [
+        {
+          friendlyName: 'Intel Wireless Bluetooth',
+          instanceId: 'USB\\VID_8087&PID_0033\\5&2F81A90C&0&10',
+          deviceClass: 'Bluetooth',
+          status: 'OK',
+          present: true,
+          problemCode: 0,
+        },
+        ...(opts.ghosts ?? []).map((g) => ({
+          friendlyName: g.friendlyName,
+          instanceId: g.instanceId,
+          deviceClass: g.deviceClass ?? 'AudioEndpoint',
+          status: 'Unknown',
+          present: false,
+          problemCode: 45,
+        })),
+      ],
+      pairedMacs: [],
+      comdb: [0x03],
+      serialMap: { COM1: '\\Device\\Serial0', COM2: '\\Device\\Serial1' },
+      activePorts: [],
+      services: opts.services ?? [
+        { name: 'bthserv', status: 'Running', startType: 'Manual' },
+        { name: 'BthAvctpSvc', status: 'Running', startType: 'Manual' },
+        { name: 'BTAGService', status: 'Running', startType: 'Manual' },
+        { name: 'DeviceAssociationService', status: 'Running', startType: 'Automatic' },
+        { name: 'Audiosrv', status: 'Running', startType: 'Automatic' },
+      ],
+      driverPackages: [],
+      events: [],
+      policy: opts.policyOptimal === false
+        ? {
+            enableMinimumEncryptionKeySize: 0,
+            minimumEncryptionKeySize: 0,
+            allowDiscoverableMode: 1,
+            allowAdvertising: 1,
+            allowPrepairing: 1,
+            allowPromptedProximalConnections: 1,
+          }
+        : {
+            enableMinimumEncryptionKeySize: 1,
+            minimumEncryptionKeySize: 16,
+            allowDiscoverableMode: 0,
+            allowAdvertising: 0,
+            allowPrepairing: 0,
+            allowPromptedProximalConnections: 0,
+          },
+    },
+  });
+
+  // Verify buildAutoFixPassActions enforces bthserv -> BthAvctpSvc -> BTAGService + settle_pnp(3000)
+  const initialScan = makeScan({
+    ghosts: [{ friendlyName: 'WH-1000XM5 Hands-Free AG', instanceId: 'SWD\\MMDEVAPI\\{0.0.0.00000000}.{aaaa}' }],
+    services: [
+      { name: 'bthserv', status: 'Stopped', startType: 'Manual' },
+      { name: 'BthAvctpSvc', status: 'Stopped', startType: 'Manual' },
+      { name: 'BTAGService', status: 'Stopped', startType: 'Manual' },
+      { name: 'DeviceAssociationService', status: 'Running', startType: 'Automatic' },
+      { name: 'Audiosrv', status: 'Running', startType: 'Automatic' },
+    ],
+  });
+  const eval1 = repairEngine.evaluateSystemFindings(initialScan.scanData, { keySize: 16 });
+  const passPlan = repairEngine.buildAutoFixPassActions(initialScan.scanData, eval1, { keySize: 16, settleDelayMs: 3000 });
+  const svcNames = passPlan.actions
+    .filter((a: { type: string }) => a.type === 'service_restart' || a.type === 'service_start')
+    .map((a: { serviceName: string }) => a.serviceName);
+  assert.deepEqual(svcNames.slice(0, 3), ['bthserv', 'BthAvctpSvc', 'BTAGService']);
+  const settleAct = passPlan.actions.find((a: { type: string }) => a.type === 'settle_pnp');
+  assert.equal(settleAct?.delayMs, 3000);
+
+  // Case A: Pass 1 removes ghost, Pass 2 catches lingering stopped BTAGService -> converges in 2 passes with ONLY 1 backup
+  const scanSequenceA = [
+    initialScan,
+    makeScan({
+      ghosts: [],
+      services: [
+        { name: 'bthserv', status: 'Running', startType: 'Manual' },
+        { name: 'BthAvctpSvc', status: 'Running', startType: 'Manual' },
+        { name: 'BTAGService', status: 'Stopped', startType: 'Manual' },
+        { name: 'DeviceAssociationService', status: 'Running', startType: 'Automatic' },
+        { name: 'Audiosrv', status: 'Running', startType: 'Automatic' },
+      ],
+    }),
+    makeScan({ ghosts: [] }),
+  ];
+  let idxA = 0;
+  const skipBackupFlagsA: boolean[] = [];
+  const resA = await repairEngine.runConvergencePasses({
+    keySize: 16,
+    maxPasses: 3,
+    settleDelayMs: 0,
+    scanFn: async () => scanSequenceA[Math.min(idxA++, scanSequenceA.length - 1)],
+    executeBatchFn: async ({ skipBackup }: { skipBackup: boolean }) => {
+      skipBackupFlagsA.push(skipBackup);
+      return {
+        success: true,
+        backupFolder: skipBackup ? undefined : 'C:\\Sanizer\\backups\\pass1',
+        restorePointStatus: 'created',
+        logs: [],
+      };
+    },
+  });
+  assert.equal(resA.passesExecuted, 2);
+  assert.equal(resA.convergedToOptimal, true);
+  assert.equal(resA.stalled, false);
+  assert.deepEqual(skipBackupFlagsA, [false, true], 'Backup must be created ONLY on pass 1');
+  assert.equal(resA.remainingDiagnostics.length, 0);
+
+  // Case B: Stall-breaker — open count stays unchanged (1 -> 1) -> stops after Pass 1 & logs exact blocking BTAGService
+  const stuckScan = makeScan({
+    services: [
+      { name: 'bthserv', status: 'Running', startType: 'Manual' },
+      { name: 'BthAvctpSvc', status: 'Running', startType: 'Manual' },
+      { name: 'BTAGService', status: 'Stopped', startType: 'Disabled' },
+      { name: 'DeviceAssociationService', status: 'Running', startType: 'Automatic' },
+      { name: 'Audiosrv', status: 'Running', startType: 'Automatic' },
+    ],
+  });
+  const resB = await repairEngine.runConvergencePasses({
+    keySize: 16,
+    maxPasses: 3,
+    settleDelayMs: 0,
+    scanFn: async () => stuckScan,
+    executeBatchFn: async () => ({ success: false, logs: [] }),
+  });
+  assert.equal(resB.passesExecuted, 1, 'Stall-breaker must halt immediately when open count does not decrease');
+  assert.equal(resB.stalled, true);
+  assert.equal(resB.convergedToOptimal, false);
+  assert.ok(
+    resB.remainingDiagnostics.some((d: string) => d.includes('BTAGService') && d.includes('Disabled')),
+    'Must explicitly diagnose blocking BTAGService with Status & StartType'
+  );
+
+  // Case C: Hard cap at max 3 passes when open count shrinks 4 -> 3 -> 2 -> 1
+  const shrinkingStart = makeScan({
+    ghosts: [
+      { friendlyName: 'A2DP Ghost 1', instanceId: 'SWD\\MMDEVAPI\\{1}' },
+      { friendlyName: 'A2DP Ghost 2', instanceId: 'SWD\\MMDEVAPI\\{2}' },
+      { friendlyName: 'A2DP Ghost 3', instanceId: 'SWD\\MMDEVAPI\\{3}' },
+      { friendlyName: 'A2DP Ghost 4', instanceId: 'SWD\\MMDEVAPI\\{4}' },
+    ],
+  });
+  const shrinkingSeq = [
+    shrinkingStart,
+    makeScan({
+      ghosts: [
+        { friendlyName: 'A2DP Ghost 2', instanceId: 'SWD\\MMDEVAPI\\{2}' },
+        { friendlyName: 'A2DP Ghost 3', instanceId: 'SWD\\MMDEVAPI\\{3}' },
+        { friendlyName: 'A2DP Ghost 4', instanceId: 'SWD\\MMDEVAPI\\{4}' },
+      ],
+    }),
+    makeScan({
+      ghosts: [
+        { friendlyName: 'A2DP Ghost 3', instanceId: 'SWD\\MMDEVAPI\\{3}' },
+        { friendlyName: 'A2DP Ghost 4', instanceId: 'SWD\\MMDEVAPI\\{4}' },
+      ],
+    }),
+    makeScan({
+      ghosts: [{ friendlyName: 'A2DP Ghost 4', instanceId: 'SWD\\MMDEVAPI\\{4}' }],
+    }),
+  ];
+  let idxC = 0;
+  const resC = await repairEngine.runConvergencePasses({
+    keySize: 16,
+    maxPasses: 3,
+    settleDelayMs: 0,
+    scanFn: async () => shrinkingSeq[Math.min(idxC++, shrinkingSeq.length - 1)],
+    executeBatchFn: async () => ({ success: true, logs: [] }),
+  });
+  assert.equal(resC.passesExecuted, 3, 'Must never exceed max 3 convergence passes');
+  assert.equal(resC.stalled, false);
+  assert.equal(resC.convergedToOptimal, false);
+  assert.ok(
+    resC.remainingDiagnostics.some((d: string) => d.includes('A2DP Ghost 4') && d.includes('SWD\\MMDEVAPI\\{4}')),
+    'Must explicitly log remaining A2DP/HFP handle with InstanceId when score < 100'
+  );
+
+  // Case D: Already optimal system -> 0 passes, 0 writes, 0 backups
+  let execCallsD = 0;
+  const resD = await repairEngine.runConvergencePasses({
+    keySize: 16,
+    maxPasses: 3,
+    settleDelayMs: 0,
+    scanFn: async () => makeScan({}),
+    executeBatchFn: async () => {
+      execCallsD++;
+      return { success: true, logs: [] };
+    },
+  });
+  assert.equal(resD.passesExecuted, 0);
+  assert.equal(execCallsD, 0);
+  assert.equal(resD.convergedToOptimal, true);
+});
+
+test('Live-Fix 1-3: StopPending isolated svchost recovery, %LOCALAPPDATA%\\Sanizer backups path, and service-only backup skip', () => {
+  // 1. StopPending deadlock recovery PowerShell script (isolated svchost kill + shared-host WARN_MANUAL guard)
+  const psStart = repairEngine.buildDeterministicServiceStartScript('BTAGService', 'start', 10);
+  assert.ok(psStart.includes('ServiceControllerStatus]::StopPending'));
+  assert.ok(psStart.includes('[TimeSpan]::FromSeconds(5)'));
+  assert.ok(psStart.includes('Get-CimInstance Win32_Service -Filter'));
+  assert.ok(psStart.includes('ProcessId'));
+  assert.ok(psStart.includes('$sharedSvcs.Count -eq 1'));
+  assert.ok(psStart.includes('Stop-Process -Id $svcPid -Force'));
+  assert.ok(psStart.includes('Start-Sleep -Milliseconds 1500'));
+  assert.ok(psStart.includes('$sharedSvcs.Count -gt 1'));
+  assert.ok(psStart.includes('hängt in geteiltem svchost — Neustart erforderlich'));
+  assert.equal(/\$pid\s*=/i.test(psStart), false, 'PowerShell script must NEVER assign to read-only built-in $PID');
+
+  // Verify StopPending mapping & diagnostics in TypeScript
+  const mappedPending = mapWindowsScanToSystemState({
+    isAdmin: true,
+    timestamp: '11:00:00',
+    scanData: {
+      pnp: [
+        {
+          friendlyName: 'Realtek Bluetooth 5.3 Adapter',
+          instanceId: 'USB\\VID_0BDA&PID_C829\\00E04C000001',
+          deviceClass: 'Bluetooth',
+          status: 'OK',
+          present: true,
+          problemCode: 0,
+        },
+      ],
+      services: [
+        { name: 'bthserv', status: 'Running', startType: 'Manual' },
+        { name: 'BthAvctpSvc', status: 'Running', startType: 'Manual' },
+        { name: 'BTAGService', status: 'StopPending', startType: 'Manual' },
+      ],
+      policy: {
+        enableMinimumEncryptionKeySize: 1,
+        minimumEncryptionKeySize: 16,
+        allowDiscoverableMode: 0,
+        allowAdvertising: 0,
+        allowPrepairing: 0,
+        allowPromptedProximalConnections: 0,
+      },
+    },
+  });
+  const btagSvc = mappedPending.services.find((s) => s.name === 'BTAGService');
+  assert.equal(btagSvc?.state, 'STOP_PENDING');
+  const pendingDiags = diagnoseHealthDeficits(mappedPending);
+  assert.ok(pendingDiags.some((d) => d.includes('BTAGService') && d.includes('StopPending-Deadlock')));
+
+  // 2. Backup & log paths ALWAYS resolve under %LOCALAPPDATA%\Sanizer (never under <exe-dir> / Program Files)
+  const expectedBase =
+    process.env.LOCALAPPDATA ||
+    (process.platform === 'win32'
+      ? path.join(os.homedir(), 'AppData', 'Local')
+      : path.join(os.homedir(), '.local', 'share'));
+  const expectedBackups = path.resolve(expectedBase, 'Sanizer', 'backups');
+  const expectedLogs = path.resolve(expectedBase, 'Sanizer', 'logs');
+  assert.equal(repairEngine.resolveBackupsRoot(), expectedBackups);
+  assert.equal(repairEngine.resolveBackupsRoot('C:\\Program Files\\Sanizer'), expectedBackups);
+  assert.equal(repairEngine.resolveLogsRoot('D:\\PortableApps\\Sanizer'), expectedLogs);
+
+  // 3. Service-only backup skip in Electron repairEngine.cjs
+  assert.equal(
+    repairEngine.requiresSystemBackup([
+      { type: 'service_start', serviceName: 'BTAGService' },
+      { type: 'service_restart', serviceName: 'BthAvctpSvc' },
+      { type: 'settle_pnp', delayMs: 3000 },
+    ]),
+    false,
+    'Pure service start/restart + settle must NOT trigger reg.exe export or Checkpoint-Computer'
+  );
+  for (const mutAct of [
+    { type: 'harden_security', keySize: 16 },
+    { type: 'remove_device', instanceId: 'BTHENUM\\DEV_1' },
+    { type: 'clear_com_ports', ports: [8] },
+    { type: 'disable_usb_selective_suspend', instanceId: 'USB\\VID_0BDA&PID_C829\\1' },
+    { type: 'disable_hfp_sco' },
+    { type: 'delete_driver', publishedName: 'oem42.inf' },
+  ]) {
+    assert.equal(
+      repairEngine.requiresSystemBackup([mutAct]),
+      true,
+      `Mutating action ${mutAct.type} must require system backup`
+    );
+  }
+
+  // 3b. Service-only Auto-Fix in TypeScript skips backup creation and logs [INFO] Kein Registry-Eingriff — Backup übersprungen
+  const serviceOnlyFix = executeAutoFixChain(mappedPending, { keySize: 16, dryRun: false });
+  assert.equal(serviceOnlyFix.convergedToOptimal, true);
+  assert.equal(serviceOnlyFix.diff?.afterHealthScore, 100);
+  assert.equal(serviceOnlyFix.nextState.backups.length, 0, 'Service-only fix must create 0 backups');
+  assert.equal(serviceOnlyFix.diff?.backupFolder, 'Übersprungen (reiner Dienst-Eingriff)');
+  assert.ok(
+    serviceOnlyFix.nextState.consoleLogs.some((l) =>
+      l.output.includes('[INFO] Kein Registry-Eingriff — Backup übersprungen')
+    )
+  );
+
+  // 3c. PS1 script uses %LOCALAPPDATA%\Sanizer\backups and StopPending isolated svchost guard
+  const ps1 = generateRepairPowerShellScript(mappedPending);
+  assert.ok(ps1.includes("Join-Path $env:LOCALAPPDATA 'Sanizer'"));
+  assert.ok(ps1.includes('ServiceControllerStatus]::StopPending'));
+  assert.ok(ps1.includes('Get-CimInstance Win32_Service'));
+  assert.ok(ps1.includes('$SharedSvcs.Count -eq 1'));
+  assert.ok(ps1.includes('Start-Sleep -Milliseconds 1500'));
+  assert.ok(ps1.includes('hängt in geteiltem svchost'));
+});
+
+
 

@@ -14,7 +14,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/engine/bluetoothLogic.test.ts src/pythonSuite/pythonSuite.test.ts src/packaging.test.ts",
-    "build:exe": "npm run build && electron-builder --win portable --x64"
+    "build:exe": "npm run build -- --base=./ && electron-builder --win portable --x64"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

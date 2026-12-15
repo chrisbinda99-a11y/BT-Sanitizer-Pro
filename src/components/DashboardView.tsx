@@ -496,7 +496,7 @@ export function DashboardView({
                 <Headphones className="w-4 h-4 text-[#60A5FA] shrink-0" aria-hidden="true" />
               </div>
               <p className="text-xs text-[#8B9BB6] mt-2 leading-relaxed">
-                Löscht verwaiste Bluetooth-Audio-Endpunkte (Status: Not Present) in MMDevices und startet BTAGService + bthserv zur Wiederherstellung von A2DP-Stereo neu.
+                Löscht verwaiste Bluetooth-Audio-Endpunkte (Status: Not Present) in MMDevices und startet bthserv → BthAvctpSvc → BTAGService mit aktivem WaitForStatus(&apos;Running&apos;, 10s) + 3s Settle-Phase neu.
               </p>
               <label className="mt-3 flex items-center gap-2 text-[11px] text-[#CBD5E7] cursor-pointer">
                 <input
@@ -509,7 +509,7 @@ export function DashboardView({
               </label>
               <p className="text-[11px] font-mono tabular-nums text-[#7C8CA8] mt-2">
                 Verwaiste Audio-Endpunkte:{' '}
-                {state.devices.filter((d) => d.isOrphanAudioEndpoint).length} · Dienste: BTAGService, bthserv
+                {state.devices.filter((d) => d.isOrphanAudioEndpoint).length} · Reihenfolge: bthserv → BthAvctpSvc → BTAGService
               </p>
             </div>
             <button

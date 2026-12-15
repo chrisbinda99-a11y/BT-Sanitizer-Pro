@@ -429,13 +429,22 @@ export default function App() {
             backupFolder: res.backupFolder ?? 'backups/auto-fix',
           };
 
+          const liveDiagnostics =
+            afterHealth < 100
+              ? res.remainingDiagnostics && res.remainingDiagnostics.length > 0
+                ? res.remainingDiagnostics
+                : []
+              : [];
+          const diagNote =
+            liveDiagnostics.length > 0 ? ` Blocker: ${liveDiagnostics[0]}` : '';
+
           setSystemState({
             ...mappedAfter,
             lastVerificationDiff: diff,
           });
           showNotice(
-            res.success ? 'success' : 'warn',
-            `Live-Auto-Fix abgeschlossen: Health Index ${beforeHealth} → ${afterHealth}, Security ${beforeSecurity} → ${afterSecurity}.`
+            res.success && afterHealth === 100 ? 'success' : 'warn',
+            `Live-Auto-Fix abgeschlossen (${res.passesExecuted ?? 1} Durchlauf): Health Index ${beforeHealth} → ${afterHealth}, Security ${beforeSecurity} → ${afterSecurity}.${diagNote}`
           );
         } else {
           setSystemState((prev) => ({
@@ -490,9 +499,15 @@ export default function App() {
         if (disableHandsFreeConflict) {
           actions.push({ type: 'disable_hfp_sco' });
         }
-        actions.push({ type: 'service_restart', serviceName: 'BTAGService' });
         actions.push({ type: 'service_restart', serviceName: 'bthserv' });
+        actions.push({ type: 'service_restart', serviceName: 'BthAvctpSvc' });
+        actions.push({ type: 'service_restart', serviceName: 'BTAGService' });
         actions.push({ type: 'service_restart', serviceName: 'Audiosrv' });
+        actions.push({
+          type: 'settle_pnp',
+          delayMs: 3000,
+          reason: 'A2DP/AVRCP/HFP Handle-Settle vor Re-Scan',
+        });
       } else if (preset === 'com_ports') {
         const ports = systemState.comPorts
           .filter((c) => c.isOrphanedBlocked)
@@ -617,10 +632,16 @@ export default function App() {
       void dispatchElectronRepair(
         'Bluetooth-Stack-Neustart',
         [
-          { type: 'service_restart', serviceName: 'DeviceAssociationService' },
           { type: 'service_restart', serviceName: 'bthserv' },
+          { type: 'service_restart', serviceName: 'BthAvctpSvc' },
           { type: 'service_restart', serviceName: 'BTAGService' },
+          { type: 'service_restart', serviceName: 'DeviceAssociationService' },
           { type: 'service_restart', serviceName: 'Audiosrv' },
+          {
+            type: 'settle_pnp',
+            delayMs: 3000,
+            reason: 'Bluetooth-Stack & Audio-Handle-Settle vor Re-Scan',
+          },
         ],
         dryRun
       );

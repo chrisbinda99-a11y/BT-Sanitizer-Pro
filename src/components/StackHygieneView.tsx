@@ -46,7 +46,7 @@ export function StackHygieneView({
               Kritische Windows-Bluetooth- & Audio-Dienste
             </h2>
             <p className="text-xs text-[#8B9BB6] mt-0.5">
-              Geordnete Steuerung von bthserv, BTAGService, DeviceAssociationService (DAF) und Audiosrv.
+              Deterministische Steuerung in Reihenfolge bthserv → BthAvctpSvc → BTAGService (+ DAF &amp; Audiosrv) mit aktivem WaitForStatus(&apos;Running&apos;, 10s).
             </p>
           </div>
 
@@ -239,8 +239,8 @@ export function StackHygieneView({
                 </h3>
                 <p className="text-xs text-[#9AA8BF] mt-1.5 leading-relaxed">
                   {activeHidCount > 0
-                    ? `Warnung: Es sind aktuell ${activeHidCount} aktive Bluetooth-Eingabegeräte (Maus/Tastatur) verbunden. Während des Neustarts von bthserv, BTAGService, DeviceAssociationService und dem Host-Controller wird die Verbindung für ca. 4–6 Sekunden unterbrochen und anschließend automatisch wiederhergestellt.`
-                    : 'BTAGService, bthserv und DeviceAssociationService werden kontrolliert heruntergefahren, der Host-Controller zurückgesetzt und alle Dienste geordnet wieder gestartet.'}
+                    ? `Warnung: Es sind aktuell ${activeHidCount} aktive Bluetooth-Eingabegeräte (Maus/Tastatur) verbunden. Während des Neustarts in Reihenfolge bthserv → BthAvctpSvc → BTAGService (+ DAF/Audiosrv & Host-Controller) wird die Verbindung für ca. 4–6 Sekunden unterbrochen und nach einer 3s Settle-Phase automatisch verifiziert.`
+                    : 'bthserv, BthAvctpSvc, BTAGService, DeviceAssociationService und Audiosrv werden deterministisch neu gestartet (WaitForStatus Running, 10s) und nach einer 3s Settle-Phase verifiziert.'}
                 </p>
               </div>
             </div>

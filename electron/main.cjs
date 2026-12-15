@@ -45,16 +45,6 @@ function isSafeExternalHttpsUrl(rawUrl) {
   }
 }
 
-function getRuntimeBaseDir() {
-  if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    return process.env.PORTABLE_EXECUTABLE_DIR;
-  }
-  if (app.isPackaged) {
-    return path.dirname(app.getPath('exe'));
-  }
-  return path.resolve(__dirname, '..');
-}
-
 function printCliHelp() {
   const helpText = [
     `${APP_TITLE} v${pkg.version || '1.0.0'} — Wissenschaftliches Windows-Bluetooth-Diagnose- & Auto-Fix-Tool`,
@@ -166,8 +156,8 @@ function rebuildTrayMenu() {
     {
       label: 'Letztes Log öffnen',
       click: () => {
-        const latest = getLatestLogFile(getRuntimeBaseDir());
-        const target = latest || resolveLogsRoot(getRuntimeBaseDir());
+        const latest = getLatestLogFile();
+        const target = latest || resolveLogsRoot();
         void shell.openPath(target);
       },
     },
@@ -213,7 +203,7 @@ async function setupTray() {
 
 async function runBackgroundOptimize(fromTrayMenu = false) {
   try {
-    const res = await runAutoFixAll(getRuntimeBaseDir(), {
+    const res = await runAutoFixAll(undefined, {
       dryRun: false,
       keySize: 16,
       disableHandsFreeConflict: false,
@@ -275,8 +265,8 @@ function registerIpcHandlers() {
       isWindows: process.platform === 'win32',
       isAdmin,
       appVersion: pkg.version || '1.0.0',
-      backupsPath: resolveBackupsRoot(getRuntimeBaseDir()),
-      logsPath: resolveLogsRoot(getRuntimeBaseDir()),
+      backupsPath: resolveBackupsRoot(),
+      logsPath: resolveLogsRoot(),
       autostartEnabled: autostartEnabledCache,
       autostartSupported: Boolean(autostart.supported),
     };
@@ -285,11 +275,11 @@ function registerIpcHandlers() {
   ipcMain.handle('bt:scan-system', async () => scanWindowsSystem());
 
   ipcMain.handle('bt:run-repair', async (_event, request) =>
-    runRepair(getRuntimeBaseDir(), request)
+    runRepair(undefined, request)
   );
 
   ipcMain.handle('bt:run-auto-fix', async (_event, options) => {
-    const res = await runAutoFixAll(getRuntimeBaseDir(), options);
+    const res = await runAutoFixAll(undefined, options);
     if (!res.success) {
       updateTrayAppearance('red', res.summary);
     } else if (res.assessment && res.assessment.warnManualCount > 0) {
@@ -301,18 +291,18 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('bt:rollback-security', async (_event, options) =>
-    rollbackSecurity(getRuntimeBaseDir(), options)
+    rollbackSecurity(undefined, options)
   );
 
   ipcMain.handle('bt:open-backups-folder', async () => {
-    const dir = resolveBackupsRoot(getRuntimeBaseDir());
+    const dir = resolveBackupsRoot();
     const err = await shell.openPath(dir);
     return { ok: !err, path: dir, error: err || null };
   });
 
   ipcMain.handle('bt:open-latest-log', async () => {
-    const latest = getLatestLogFile(getRuntimeBaseDir());
-    const target = latest || resolveLogsRoot(getRuntimeBaseDir());
+    const latest = getLatestLogFile();
+    const target = latest || resolveLogsRoot();
     const err = await shell.openPath(target);
     return { ok: !err, path: target, error: err || null };
   });
@@ -332,7 +322,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('bt:uninstall-cleanup', async (_event, options) => {
-    const res = await runUninstallCleanup(getRuntimeBaseDir(), options || {});
+    const res = await runUninstallCleanup(undefined, options || {});
     autostartEnabledCache = false;
     rebuildTrayMenu();
     return res;
@@ -402,7 +392,7 @@ if (FLAG_HELP) {
   app.exit(0);
 } else if (FLAG_UNINSTALL_CLEANUP) {
   app.whenReady().then(async () => {
-    const res = await runUninstallCleanup(getRuntimeBaseDir(), {
+    const res = await runUninstallCleanup(undefined, {
       removeLogs: true,
       removeBackups: FLAG_REMOVE_BACKUPS,
     });

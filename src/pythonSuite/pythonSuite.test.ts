@@ -70,6 +70,7 @@ test('core/scanner.py uses UTF-8 PowerShell preamble, CIM Win32_PnPSignedDriver,
   assert.ok(scanner.includes('Win32_PnPSignedDriver'));
   assert.ok(scanner.includes('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8'));
   assert.ok(scanner.includes('scan_paired_bthport_macs'));
+  assert.ok(scanner.includes('BthAvctpSvc'));
   assert.equal(scanner.includes('r"\\\\(COM'), false);
 
   const cleaner = PYTHON_PROJECT_FILES.find((f) => f.path === 'core/cleaner.py')?.content ?? '';
@@ -77,6 +78,11 @@ test('core/scanner.py uses UTF-8 PowerShell preamble, CIM Win32_PnPSignedDriver,
   assert.ok(cleaner.includes('enforce_bt_policies_idempotent'));
   assert.ok(cleaner.includes('run_uninstall_cleanup'));
   assert.ok(cleaner.includes('SanizerAutoGuard'));
+  assert.ok(cleaner.includes('BT_AUDIO_SERVICE_ORDER'));
+  assert.ok(cleaner.includes('WaitForStatus'));
+  assert.ok(cleaner.includes('PNP_SETTLE_DELAY_SEC'));
+  assert.ok(cleaner.includes('MAX_CONVERGENCE_PASSES'));
+  assert.ok(cleaner.includes('diagnose_remaining_issues'));
 
   const mainPy = PYTHON_PROJECT_FILES.find((f) => f.path === 'main.py')?.content ?? '';
   assert.ok(mainPy.includes('CreateMutexW'));

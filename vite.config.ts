@@ -12,9 +12,9 @@ import {defineConfig} from 'vite';
 const ROOT_DIR =
   import.meta.dirname ?? path.dirname(fileURLToPath(import.meta.url));
 
-export default defineConfig(() => {
+export default defineConfig(({command}) => {
   return {
-    base: './',
+    base: command === 'serve' ? '/' : '/BT-Sanitizer-Pro/',
     plugins: [
       react(),
       tailwindcss(),

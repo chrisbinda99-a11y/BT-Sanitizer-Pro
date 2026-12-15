@@ -767,7 +767,7 @@ class MainWindow(QMainWindow):
         elif preset == "audio":
             audio_ghosts = [d for d in self.report.devices if d.is_orphan_audio]
             self.cleaner.remove_pnp_devices(audio_ghosts, self.unlocked_hid_ids, self.report, dry_run=dry)
-            self.cleaner.restart_service_sequence(["BTAGService", "bthserv"], dry_run=dry)
+            self.cleaner.restart_service_sequence(["bthserv", "BthAvctpSvc", "BTAGService", "Audiosrv"], dry_run=dry)
         elif preset == "com":
             self.cleaner.release_orphaned_com_ports(self.report.com_ports, self.report.comdb_raw, self.report, dry_run=dry)
         if not dry:
@@ -793,7 +793,7 @@ class MainWindow(QMainWindow):
         )
         if ans == QMessageBox.StandardButton.Yes:
             self.cleaner.restart_service_sequence(
-                ["BTAGService", "bthserv", "DeviceAssociationService"], dry_run=self.dry_run_cb.isChecked()
+                ["bthserv", "BthAvctpSvc", "BTAGService", "DeviceAssociationService", "Audiosrv"], dry_run=self.dry_run_cb.isChecked()
             )
 
     def _open_backup_dir(self) -> None:

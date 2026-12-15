@@ -22,7 +22,7 @@ export type RegistryAccessStatus =
   | 'protected_system'
   | 'missing';
 
-export type ServiceRunState = 'RUNNING' | 'STOPPED' | 'PAUSED' | 'ERROR';
+export type ServiceRunState = 'RUNNING' | 'STOPPED' | 'STOP_PENDING' | 'PAUSED' | 'ERROR';
 
 export type ServiceStartType = 'AUTO_START' | 'DEMAND_START' | 'DISABLED';
 
@@ -238,6 +238,7 @@ export interface AssessmentSummary {
   policyDiffCount: number;
   safeAutoGhostIds: string[];
   safeAutoComPorts: number[];
+  safeAutoServices?: string[];
   warnManualDrivers: string[];
 }
 
@@ -292,6 +293,8 @@ export interface ElectronRepairAction {
     | 'scan_devices'
     | 'delete_driver'
     | 'service_restart'
+    | 'service_start'
+    | 'settle_pnp'
     | 'clear_com_ports'
     | 'harden_security'
     | 'disable_usb_selective_suspend'
@@ -299,6 +302,8 @@ export interface ElectronRepairAction {
   instanceId?: string;
   publishedName?: string;
   serviceName?: string;
+  delayMs?: number;
+  reason?: string;
   ports?: number[];
   keySize?: 7 | 16;
   disableDiscoverable?: boolean;
@@ -336,6 +341,10 @@ export interface ElectronScanResponse {
 export interface ElectronAutoFixResponse extends ElectronRepairResponse {
   beforeScan?: ElectronScanResponse;
   afterScan?: ElectronScanResponse;
+  passesExecuted?: number;
+  convergedToOptimal?: boolean;
+  stalled?: boolean;
+  remainingDiagnostics?: string[];
   assessment?: {
     decisions: EngineDecision[];
     hasEvent48: boolean;

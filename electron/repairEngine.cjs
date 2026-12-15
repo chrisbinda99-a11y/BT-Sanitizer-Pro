@@ -14,10 +14,23 @@ const INSTANCE_ID_REGEX = /^[A-Za-z0-9\\&_\-{}.]+$/;
 const OEM_INF_REGEX = /^oem\d+\.inf$/i;
 const ALLOWED_SERVICES = new Set([
   'bthserv',
+  'BthAvctpSvc',
   'BTAGService',
   'DeviceAssociationService',
   'Audiosrv',
 ]);
+// Verbindliche Startreihenfolge für BT-Audio (Basis-Stack -> AVCTP/AVRCP/A2DP -> Audio-Gateway/HFP)
+const BT_AUDIO_SERVICE_ORDER = ['bthserv', 'BthAvctpSvc', 'BTAGService'];
+const ALL_BT_SERVICE_ORDER = [
+  'bthserv',
+  'BthAvctpSvc',
+  'BTAGService',
+  'DeviceAssociationService',
+  'Audiosrv',
+];
+const SERVICE_WAIT_TIMEOUT_SEC = 10;
+const PNP_SETTLE_DELAY_MS = 3000;
+const MAX_CONVERGENCE_PASSES = 3;
 const ALLOWED_KEY_SIZES = new Set([7, 16]);
 const TASK_NAME = '\\SanizerAutoGuard';
 const POLICY_REG_KEY = 'HKLM\\SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth';
@@ -76,15 +89,10 @@ function folderStamp() {
 }
 
 /**
- * Windows-compliant runtime directories under %LOCALAPPDATA%\Sanizer
- * (never writes runtime artifacts into C:\Program Files).
+ * Windows-compliant runtime directories strictly under %LOCALAPPDATA%\Sanizer
+ * (never writes runtime artifacts into C:\Program Files or <exe-dir>).
  */
-function resolveSanizerDataRoot(customBaseDir) {
-  if (customBaseDir) {
-    const resolved = path.resolve(customBaseDir);
-    fs.mkdirSync(resolved, { recursive: true });
-    return resolved;
-  }
+function resolveSanizerDataRoot() {
   const localAppData =
     process.env.LOCALAPPDATA ||
     (process.platform === 'win32'
@@ -95,8 +103,8 @@ function resolveSanizerDataRoot(customBaseDir) {
   return root;
 }
 
-function resolveBackupsRoot(customBaseDir) {
-  const root = path.join(resolveSanizerDataRoot(customBaseDir), 'backups');
+function resolveBackupsRoot() {
+  const root = path.join(resolveSanizerDataRoot(), 'backups');
   fs.mkdirSync(root, { recursive: true });
   return root;
 }
@@ -183,6 +191,221 @@ async function runPowerShellEncoded(scriptText, timeoutMs = 35000) {
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
     timeoutMs
   );
+}
+
+function sleepMs(ms) {
+  const safeMs = Math.max(0, Number(ms) || 0);
+  if (safeMs === 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, safeMs));
+}
+
+/**
+ * Actions that actually mutate Windows Registry, ComDB, PnP device tree, or DriverStore.
+ * Pure service start/restart or settle pauses do NOT require reg.exe export / Restore Point.
+ */
+const MUTATING_BACKUP_ACTION_TYPES = new Set([
+  'remove_device',
+  'restart_device',
+  'enable_device',
+  'scan_devices',
+  'delete_driver',
+  'clear_com_ports',
+  'harden_security',
+  'disable_usb_selective_suspend',
+  'disable_hfp_sco',
+]);
+
+function requiresSystemBackup(actions) {
+  if (!Array.isArray(actions) || actions.length === 0) return false;
+  return actions.some(
+    (act) => act && typeof act === 'object' && MUTATING_BACKUP_ACTION_TYPES.has(act.type)
+  );
+}
+
+/**
+ * Builds a deterministic PowerShell script that:
+ * 1) Handles hung StopPending services (e.g. BTAGService) safely:
+ *    - Waits up to 5s for self-transition to Stopped
+ *    - Inspects Win32_Service ProcessId + Shared-Host guard (Count -eq 1)
+ *    - Only terminates isolated svchost.exe (Stop-Process -Force + 1500ms settle);
+ *      if shared with other services (Count -gt 1), returns sharedHostConflict (WARN_MANUAL) without killing.
+ * 2) Starts/restarts the whitelisted Windows service and actively waits via
+ *    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(10)).
+ */
+function buildDeterministicServiceStartScript(serviceName, mode = 'restart', timeoutSec = SERVICE_WAIT_TIMEOUT_SEC) {
+  const safeSvc = sanitizeServiceName(serviceName);
+  const safeTimeout = Math.max(1, Math.min(30, Number(timeoutSec) || SERVICE_WAIT_TIMEOUT_SEC));
+  const shouldStopFirst = mode === 'restart';
+  return `
+$ErrorActionPreference = 'Stop'
+$svcName = '${safeSvc}'
+$timeout = [TimeSpan]::FromSeconds(${safeTimeout})
+$stopPendingWait = [TimeSpan]::FromSeconds(5)
+$recoveredStopPendingPid = $null
+$svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if ($null -eq $svc) {
+  [PSCustomObject]@{ ok = $false; name = $svcName; status = 'Missing'; startType = 'Unknown'; pid = 0; sharedHostConflict = $false; sharedServices = @(); recoveredStopPendingPid = $null; error = "Dienst '$svcName' nicht auf diesem System installiert." } | ConvertTo-Json -Compress
+  exit 0
+}
+try {
+  $svc.Refresh()
+  if ('${shouldStopFirst ? '1' : '0'}' -eq '1' -and $svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+    try { $svc.WaitForStatus('Stopped', $timeout) } catch {}
+    $svc.Refresh()
+  }
+  if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) {
+    try { $svc.WaitForStatus('Stopped', $stopPendingWait) } catch {}
+    $svc.Refresh()
+  }
+  if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) {
+    $cimSvc = Get-CimInstance Win32_Service -Filter "Name='$svcName'" -ErrorAction SilentlyContinue
+    $svcPid = if ($cimSvc) { [int]$cimSvc.ProcessId } else { 0 }
+    $sharedSvcs = if ($svcPid -gt 0) {
+      @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { [int]$_.ProcessId -eq $svcPid })
+    } else {
+      @()
+    }
+    if ($svcPid -gt 0 -and $sharedSvcs.Count -eq 1) {
+      Stop-Process -Id $svcPid -Force -ErrorAction Stop
+      Start-Sleep -Milliseconds 1500
+      try { $svc.WaitForStatus('Stopped', $stopPendingWait) } catch {}
+      $svc.Refresh()
+      $recoveredStopPendingPid = $svcPid
+    } elseif ($svcPid -gt 0 -and $sharedSvcs.Count -gt 1) {
+      [PSCustomObject]@{
+        ok = $false
+        name = $svcName
+        status = $svc.Status.ToString()
+        startType = $svc.StartType.ToString()
+        pid = $svcPid
+        sharedHostConflict = $true
+        sharedServices = @($sharedSvcs | Select-Object -ExpandProperty Name)
+        recoveredStopPendingPid = $null
+        error = "$svcName hängt in geteiltem svchost — Neustart erforderlich"
+      } | ConvertTo-Json -Compress
+      exit 0
+    } else {
+      [PSCustomObject]@{
+        ok = $false
+        name = $svcName
+        status = $svc.Status.ToString()
+        startType = $svc.StartType.ToString()
+        pid = $svcPid
+        sharedHostConflict = $false
+        sharedServices = @()
+        recoveredStopPendingPid = $null
+        error = "$svcName verbleibt in StopPending ohne isolierbare Prozess-ID — Neustart erforderlich"
+      } | ConvertTo-Json -Compress
+      exit 0
+    }
+  }
+  if ($svc.StartType -eq 'Disabled') {
+    Set-Service -Name $svcName -StartupType Manual -ErrorAction SilentlyContinue
+  }
+  if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+    Start-Service -Name $svcName -ErrorAction Stop
+  }
+  $svc.WaitForStatus('Running', $timeout)
+  $svc.Refresh()
+  [PSCustomObject]@{
+    ok = ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
+    name = $svc.Name
+    status = $svc.Status.ToString()
+    startType = $svc.StartType.ToString()
+    pid = 0
+    sharedHostConflict = $false
+    sharedServices = @()
+    recoveredStopPendingPid = $recoveredStopPendingPid
+    error = $null
+  } | ConvertTo-Json -Compress
+} catch {
+  $svc.Refresh()
+  [PSCustomObject]@{
+    ok = $false
+    name = $svcName
+    status = $svc.Status.ToString()
+    startType = $svc.StartType.ToString()
+    pid = 0
+    sharedHostConflict = $false
+    sharedServices = @()
+    recoveredStopPendingPid = $recoveredStopPendingPid
+    error = $_.Exception.Message
+  } | ConvertTo-Json -Compress
+}
+`;
+}
+
+/**
+ * Deterministically starts or restarts a Windows service (including isolated StopPending deadlock recovery)
+ * and actively waits for Running (10s).
+ */
+async function ensureServiceRunningDeterministic(serviceName, mode = 'restart', dryRun = false, timeoutSec = SERVICE_WAIT_TIMEOUT_SEC) {
+  const safeSvc = sanitizeServiceName(serviceName);
+  if (dryRun) {
+    return {
+      ok: true,
+      name: safeSvc,
+      status: 'Running',
+      sharedHostConflict: false,
+      warnManual: false,
+      recoveredStopPendingPid: null,
+      log: {
+        timestamp: nowStamp(),
+        command: `[DRY-RUN] ${mode === 'restart' ? 'Restart-Service' : 'Start-Service'} ${safeSvc} + StopPending-Guard + WaitForStatus('Running', ${timeoutSec}s)`,
+        returnCode: 0,
+        mode: 'DRY-RUN',
+        output: `Simuliert: Dienst ${safeSvc} würde (inkl. StopPending-Deadlock-Schutz) deterministisch gestartet und aktiv auf Status 'Running' (max. ${timeoutSec}s) gewartet.`,
+      },
+    };
+  }
+
+  const ps = buildDeterministicServiceStartScript(safeSvc, mode, timeoutSec);
+  const res = await runPowerShellEncoded(ps, (timeoutSec + 22) * 1000);
+  let parsed = null;
+  try {
+    parsed = res.stdout ? JSON.parse(res.stdout) : null;
+  } catch {
+    parsed = null;
+  }
+  const ok = Boolean(parsed && parsed.ok);
+  const finalStatus = parsed ? parsed.status : 'Unknown';
+  const sharedHostConflict = Boolean(parsed && parsed.sharedHostConflict);
+  const sharedServices = Array.isArray(parsed && parsed.sharedServices) ? parsed.sharedServices : [];
+  const recoveredPid = parsed && parsed.recoveredStopPendingPid ? Number(parsed.recoveredStopPendingPid) : null;
+  const detailErr = parsed && parsed.error ? parsed.error : res.stderr || res.output;
+
+  let outputText;
+  if (sharedHostConflict) {
+    const sharedList = sharedServices.length > 0 ? ` (PID=${parsed.pid || '?'}, Dienste: ${sharedServices.join(', ')})` : '';
+    outputText = `[WARN_MANUAL] ${safeSvc} hängt in geteiltem svchost${sharedList} — Neustart erforderlich`;
+  } else if (ok && recoveredPid) {
+    outputText = `[LIVE] Hung StopPending PID=${recoveredPid} isoliert beendet -> ${safeSvc} neu gestartet -> Running`;
+  } else if (ok) {
+    outputText = `Dienst '${safeSvc}' verifiziert im Status 'Running' (StartType=${parsed.startType}).`;
+  } else {
+    outputText = `Dienst '${safeSvc}' erreichte Status 'Running' nicht innerhalb ${timeoutSec}s (Aktuell=${finalStatus}, StartType=${parsed ? parsed.startType : 'Unbekannt'}): ${detailErr}`;
+  }
+
+  return {
+    ok,
+    name: safeSvc,
+    status: finalStatus,
+    startType: parsed ? parsed.startType : 'Unknown',
+    pid: parsed && parsed.pid ? Number(parsed.pid) : 0,
+    sharedHostConflict,
+    sharedServices,
+    warnManual: sharedHostConflict,
+    recoveredStopPendingPid: recoveredPid,
+    error: ok ? null : detailErr,
+    log: {
+      timestamp: nowStamp(),
+      command: `${mode === 'restart' ? 'Restart-Service' : 'Start-Service'} ${safeSvc} -> WaitForStatus('Running', ${timeoutSec}s)`,
+      returnCode: ok ? 0 : (res.returnCode || 1),
+      mode: ok ? 'LIVE' : 'WARN',
+      output: outputText,
+    },
+  };
 }
 
 async function checkIsAdmin() {
@@ -620,7 +843,7 @@ $hfpPath = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Han
 $hfp = if (Test-Path $hfpPath) { Get-ItemProperty -Path $hfpPath -ErrorAction SilentlyContinue } else { $null }
 
 $svcs = @(
-  foreach ($svcName in @('bthserv','BTAGService','DeviceAssociationService','Audiosrv')) {
+  foreach ($svcName in @('bthserv','BthAvctpSvc','BTAGService','DeviceAssociationService','Audiosrv')) {
     $s = Get-Service -Name $svcName -ErrorAction SilentlyContinue
     if ($s) {
       [PSCustomObject]@{ name = $s.Name; displayName = $s.DisplayName; status = $s.Status.ToString(); startType = $s.StartType.ToString() }
@@ -907,7 +1130,60 @@ function evaluateSystemFindings(scanData, options = {}) {
     });
   }
 
-  // 5. Driver Store Hygiene (strictly WARN_MANUAL for superseded unused oem*.inf; KEEP for inbox/inUse)
+  // 5. Bluetooth & Audio Services (deterministische Reihenfolge: bthserv -> BthAvctpSvc -> BTAGService -> DAF/Audiosrv)
+  const rawServices = Array.isArray(scanData.services) ? scanData.services : [];
+  const serviceByName = new Map(rawServices.map((s) => [String(s.name || ''), s]));
+  const safeAutoServices = [];
+  for (const svcName of ALL_BT_SERVICE_ORDER) {
+    const svc = serviceByName.get(svcName);
+    if (!svc) continue;
+    const statusStr = String(svc.status || 'Unknown');
+    const isRunning = statusStr.toUpperCase() === 'RUNNING';
+    if (!isRunning) {
+      safeAutoServices.push({
+        name: svcName,
+        status: statusStr,
+        startType: String(svc.startType || 'Unknown'),
+        displayName: svc.displayName || svcName,
+      });
+      decisions.push({
+        id: `auto-svc-${svcName}`,
+        module: 'service',
+        category: 'SAFE_AUTO',
+        title: `BT-Audio-/Stack-Dienst nicht aktiv: ${svcName} (${statusStr})`,
+        reason: `Dienst '${svcName}' ist '${statusStr}' (StartType=${svc.startType || 'Unbekannt'}). Wird in Reihenfolge bthserv → BthAvctpSvc → BTAGService mit WaitForStatus('Running', 10s) gestartet.`,
+        serviceName: svcName,
+      });
+    } else {
+      decisions.push({
+        id: `keep-svc-${svcName}`,
+        module: 'service',
+        category: 'KEEP',
+        title: `Dienst aktiv: ${svcName}`,
+        reason: `Status Running (StartType=${svc.startType || 'Unbekannt'}).`,
+        serviceName: svcName,
+      });
+    }
+  }
+
+  // 6. Active PnP Problem Codes (10, 22, 28, 31, 43) — including A2DP/AVRCP/HFP audio handles
+  const safeAutoProblemDevices = [];
+  for (const dev of pnpList) {
+    const prob = Number(dev.problemCode || 0);
+    if (prob !== 0 && prob !== 45) {
+      safeAutoProblemDevices.push(dev);
+      decisions.push({
+        id: `auto-prob-${dev.instanceId}`,
+        module: 'pnp',
+        category: 'SAFE_AUTO',
+        title: `Geräte-/Audio-Handle-Fehler Code ${prob}: ${dev.friendlyName || dev.instanceId}`,
+        reason: `PnP-Status=${dev.status || 'Error'}, Class=${dev.deviceClass || 'Bluetooth'}, ProblemCode=${prob}.`,
+        instanceId: String(dev.instanceId || ''),
+      });
+    }
+  }
+
+  // 7. Driver Store Hygiene (strictly WARN_MANUAL for superseded unused oem*.inf; KEEP for inbox/inUse)
   const outdatedDrivers = driverPackages.filter(
     (pkg) => pkg.isOem && !pkg.inUse && pkg.isOutdatedDuplicate
   );
@@ -922,17 +1198,106 @@ function evaluateSystemFindings(scanData, options = {}) {
     });
   }
 
+  const openAudioGhosts = safeAutoGhosts.filter(
+    (g) =>
+      g.deviceClass === 'AudioEndpoint' ||
+      g.deviceClass === 'MEDIA' ||
+      /A2DP|AVRCP|HFP|HANDS-FREE|MMDEVAPI|BTHHFENUM/i.test(`${g.friendlyName || ''} ${g.instanceId || ''}`)
+  );
+
   return {
     decisions,
     hasEvent48,
     policyChanges: hasEvent48 ? [] : policyDiff.changes,
     safeAutoGhosts,
+    openAudioGhosts,
     safeAutoComPorts,
+    safeAutoServices,
+    safeAutoProblemDevices,
     outdatedDrivers,
     safeAutoCount: decisions.filter((d) => d.category === 'SAFE_AUTO').length,
     warnManualCount: decisions.filter((d) => d.category === 'WARN_MANUAL').length,
     keepCount: decisions.filter((d) => d.category === 'KEEP').length,
   };
+}
+
+/**
+ * Mirrors calculateHealthIndex on raw Windows scanData so the convergence engine
+ * knows the exact Health Score (0-100) and can pinpoint every deduction < 100%.
+ */
+function calculateScanHealthScore(scanData, assessment) {
+  const pnpList = Array.isArray(scanData.pnp) ? scanData.pnp : [];
+  const hasAdapter = pnpList.some(
+    (d) =>
+      d.deviceClass === 'Bluetooth' ||
+      String(d.instanceId || '').toUpperCase().startsWith('USB\\') ||
+      String(d.instanceId || '').toUpperCase().startsWith('BTHENUM\\')
+  );
+  if (!hasAdapter) return 0;
+
+  const ghostCount = assessment.safeAutoGhosts.length;
+  const blockedComCount = assessment.safeAutoComPorts.length;
+  const orphanAudioCount = assessment.openAudioGhosts.length;
+  const errorDeviceCount = assessment.safeAutoProblemDevices.length;
+  const stoppedServiceCount = assessment.safeAutoServices.length;
+
+  const totalDeduction =
+    Math.min(24, ghostCount * 4) +
+    Math.min(16, blockedComCount * 2) +
+    Math.min(16, orphanAudioCount * 4) +
+    Math.min(21, errorDeviceCount * 7) +
+    Math.min(16, stoppedServiceCount * 8);
+
+  return Math.max(0, Math.min(100, 100 - totalDeduction));
+}
+
+/**
+ * Builds precise, non-black-box technical diagnosis lines whenever Health Score < 100%
+ * or SAFE_AUTO items remain open (exact service name, PnP status, A2DP/HFP handle).
+ */
+function diagnoseRemainingIssues(scanData, assessment) {
+  const reasons = [];
+  for (const svc of assessment.safeAutoServices || []) {
+    const roleHint =
+      svc.name === 'bthserv'
+        ? 'Basis-Bluetooth-Stack'
+        : svc.name === 'BthAvctpSvc'
+          ? 'AVCTP/AVRCP/A2DP-Steuerung'
+          : svc.name === 'BTAGService'
+            ? 'Hands-Free/HFP Audio-Gateway'
+            : svc.displayName || svc.name;
+    reasons.push(
+      `Dienst '${svc.name}' (${roleHint}) nicht bereit: Status=${svc.status}, StartType=${svc.startType}`
+    );
+  }
+  for (const audioGhost of assessment.openAudioGhosts || []) {
+    reasons.push(
+      `A2DP/HFP Audio-Handle noch verwaist: '${audioGhost.friendlyName || audioGhost.instanceId}' [Class=${audioGhost.deviceClass}, Status=${audioGhost.status}, Present=${Boolean(audioGhost.present)}, InstanceId=${audioGhost.instanceId}]`
+    );
+  }
+  const audioIds = new Set((assessment.openAudioGhosts || []).map((g) => g.instanceId));
+  for (const g of assessment.safeAutoGhosts || []) {
+    if (audioIds.has(g.instanceId)) continue;
+    reasons.push(
+      `PnP-Ghost-Instanz noch offen: '${g.friendlyName || g.instanceId}' [Status=${g.status}, Present=${Boolean(g.present)}, InstanceId=${g.instanceId}]`
+    );
+  }
+  for (const dev of assessment.safeAutoProblemDevices || []) {
+    reasons.push(
+      `PnP-/Audio-Gerätefehler aktiv: '${dev.friendlyName || dev.instanceId}' [Class=${dev.deviceClass}, Status=${dev.status}, ProblemCode=${dev.problemCode}, InstanceId=${dev.instanceId}]`
+    );
+  }
+  if ((assessment.safeAutoComPorts || []).length > 0) {
+    reasons.push(
+      `Verwaiste ComDB-Ports noch reserviert: ${assessment.safeAutoComPorts.map((p) => `COM${p}`).join(', ')}`
+    );
+  }
+  if ((assessment.policyChanges || []).length > 0) {
+    reasons.push(
+      `Abweichende Bluetooth-Policies: ${assessment.policyChanges.map((c) => `${c.name}=${c.actualVal ?? 'fehlt'}→${c.targetVal}`).join(', ')}`
+    );
+  }
+  return reasons;
 }
 
 async function runRepair(customBaseDir, request) {
@@ -1023,16 +1388,32 @@ async function runRepair(customBaseDir, request) {
     }
   }
 
-  const backup = await createMandatoryBackup(
-    customBaseDir,
-    request.reason || 'Sanizer-Reparatur',
-    dryRun,
-    { request }
-  );
+  const needsBackup = requiresSystemBackup(actions);
+  const backup = needsBackup
+    ? await createMandatoryBackup(
+        customBaseDir,
+        request.reason || 'Sanizer-Reparatur',
+        dryRun,
+        { request }
+      )
+    : {
+        folderName: null,
+        restorePointStatus: 'skipped_service_only',
+        logs: [
+          {
+            timestamp: nowStamp(),
+            command: 'BackupGuard.check()',
+            returnCode: 0,
+            mode: 'SCAN',
+            output: '[INFO] Kein Registry-Eingriff — Backup übersprungen',
+          },
+        ],
+      };
   logs.push(...backup.logs);
 
   let executedCount = 0;
   let policyEnforcedInBatch = false;
+  const sharedHostConflicts = [];
 
   for (const act of actions) {
     if (!act || typeof act !== 'object') continue;
@@ -1111,22 +1492,35 @@ async function runRepair(customBaseDir, request) {
         logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
       }
       executedCount++;
-    } else if (act.type === 'service_restart') {
+    } else if (act.type === 'service_restart' || act.type === 'service_start') {
       const svc = sanitizeServiceName(act.serviceName);
+      const svcMode = act.type === 'service_start' ? 'start' : 'restart';
+      const svcRes = await ensureServiceRunningDeterministic(svc, svcMode, dryRun, SERVICE_WAIT_TIMEOUT_SEC);
+      logs.push(svcRes.log);
+      if (svcRes.sharedHostConflict) {
+        sharedHostConflicts.push(`${svc} hängt in geteiltem svchost — Neustart erforderlich`);
+      }
+      executedCount++;
+    } else if (act.type === 'settle_pnp') {
+      const delayMs = Math.max(0, Math.min(10000, Number(act.delayMs ?? PNP_SETTLE_DELAY_MS)));
       if (dryRun) {
         logs.push({
           timestamp: nowStamp(),
-          command: `[DRY-RUN] sc.exe stop ${svc} && sc.exe start ${svc}`,
+          command: `[DRY-RUN] Start-Sleep -Milliseconds ${delayMs} (PnP- & Audio-Handle-Settle-Phase)`,
           returnCode: 0,
           mode: 'DRY-RUN',
-          output: `Simuliert: Dienst ${svc} würde sauber neu gestartet.`,
+          output: `Simuliert: ${delayMs} ms Settle-Pause für A2DP-, AVRCP- und HFP-Handle-Neuenumerierung.`,
         });
       } else {
-        await runSafeCommand('sc.exe', ['stop', svc]);
-        const res = await runSafeCommand('sc.exe', ['start', svc]);
-        logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+        await sleepMs(delayMs);
+        logs.push({
+          timestamp: nowStamp(),
+          command: `Start-Sleep -Milliseconds ${delayMs} (PnP- & Audio-Handle-Settle-Phase)`,
+          returnCode: 0,
+          mode: 'SCAN',
+          output: `Settle-Phase (${delayMs} ms) abgeschlossen — Windows A2DP-, AVRCP- und HFP-Handles neu enumeriert.`,
+        });
       }
-      executedCount++;
     } else if (act.type === 'disable_usb_selective_suspend') {
       const id = sanitizeInstanceId(act.instanceId);
       if (dryRun) {
@@ -1240,66 +1634,33 @@ Set-ItemProperty -Path $arbiter -Name 'ComDB' -Value $raw -Type Binary
     backupFolder: backup.folderName,
     restorePointStatus: backup.restorePointStatus,
     executedCount,
+    sharedHostConflicts,
     logs,
     summary: dryRun
       ? `Dry-Run: ${executedCount} Reparatur-Aktion(en) simuliert.`
-      : `${executedCount} Reparatur-Aktion(en) ausgeführt (Backup: ${backup.folderName}).`,
+      : backup.folderName
+        ? `${executedCount} Reparatur-Aktion(en) ausgeführt (Backup: ${backup.folderName}).`
+        : `${executedCount} Dienst-Aktion(en) ausgeführt (kein Registry-Eingriff — Backup übersprungen).`,
   };
 }
 
 /**
- * Paket 3: Evaluate -> Decide -> Act 1-Click Auto-Fix Engine.
- * Executes ONLY verified SAFE_AUTO items. If 0 changes needed, writes 0 registry entries and 0 backups ("System optimal").
+ * Builds the ordered SAFE_AUTO action batch for a single convergence pass.
+ * Enforces strict BT-Audio service order: 1) bthserv -> 2) BthAvctpSvc -> 3) BTAGService
+ * (+ DeviceAssociationService / Audiosrv if stopped or after PnP changes), followed by
+ * a mandatory PnP & Audio-Handle settle pause before re-scanning.
  */
-async function runAutoFixAll(customBaseDir, options = {}) {
-  const dryRun = Boolean(options && options.dryRun);
-  const keySize = Number(options && options.keySize) === 7 ? 7 : 16;
-  const disableHandsFreeConflict = Boolean(options && options.disableHandsFreeConflict);
-
-  if (process.platform !== 'win32') {
-    return {
-      success: false,
-      dryRun,
-      logs: [
-        {
-          timestamp: nowStamp(),
-          command: 'platform-check',
-          returnCode: 1,
-          mode: 'WARN',
-          output: 'Direkter Live-Auto-Fix benötigt Windows 10 oder 11.',
-        },
-      ],
-      summary: 'Nur unter Windows ausführbar.',
-    };
-  }
-
-  const beforeScan = await scanWindowsSystem();
-  if (!beforeScan.supported || beforeScan.scanFailed) {
-    return {
-      success: false,
-      dryRun,
-      logs: beforeScan.log ? [beforeScan.log] : [],
-      summary: beforeScan.reason || 'Windows-Systemscan fehlgeschlagen.',
-    };
-  }
-
-  const scanData = beforeScan.scanData || {};
-  const assessment = evaluateSystemFindings(scanData, { keySize });
-  const decisionLogs = assessment.decisions.map((d) => ({
-    timestamp: nowStamp(),
-    command: `Assess[${d.category}] ${d.module}`,
-    returnCode: 0,
-    mode: d.category === 'WARN_MANUAL' ? 'WARN' : 'SCAN',
-    output: `${d.title} — ${d.reason}`,
-  }));
-
+function buildAutoFixPassActions(scanData, assessment, options = {}) {
+  const keySize = Number(options.keySize) === 7 ? 7 : 16;
+  const disableHandsFreeConflict = Boolean(options.disableHandsFreeConflict);
+  const settleDelayMs = options.settleDelayMs !== undefined ? options.settleDelayMs : PNP_SETTLE_DELAY_MS;
   const actions = [];
 
-  for (const g of assessment.safeAutoGhosts) {
+  for (const g of assessment.safeAutoGhosts || []) {
     actions.push({ type: 'remove_device', instanceId: g.instanceId });
   }
 
-  if (assessment.safeAutoComPorts.length > 0) {
+  if ((assessment.safeAutoComPorts || []).length > 0) {
     actions.push({ type: 'clear_com_ports', ports: assessment.safeAutoComPorts });
   }
 
@@ -1329,17 +1690,31 @@ async function runAutoFixAll(customBaseDir, options = {}) {
     actions.push({ type: 'disable_hfp_sco' });
   }
 
-  // Only restart stopped critical services or when ghosts/problem codes were fixed
-  const stoppedServices = (Array.isArray(scanData.services) ? scanData.services : []).filter(
-    (s) => String(s.status || '').toUpperCase() !== 'RUNNING'
-  );
-  if (stoppedServices.length > 0 || healedCodeCount > 0 || assessment.safeAutoGhosts.length > 0) {
-    for (const svcName of ['BTAGService', 'DeviceAssociationService', 'bthserv']) {
-      actions.push({ type: 'service_restart', serviceName: svcName });
+  // Deterministische Dienst-Startreihenfolge: 1) bthserv -> 2) BthAvctpSvc -> 3) BTAGService
+  const stoppedNames = new Set((assessment.safeAutoServices || []).map((s) => s.name));
+  const hadPnpOrAudioChange =
+    healedCodeCount > 0 ||
+    (assessment.safeAutoGhosts || []).length > 0 ||
+    (disableHandsFreeConflict && !scanData.handsFreeScoDisabled);
+
+  if (stoppedNames.size > 0 || hadPnpOrAudioChange) {
+    const installedNames = new Set(
+      (Array.isArray(scanData.services) ? scanData.services : []).map((s) => s.name)
+    );
+    for (const svcName of BT_AUDIO_SERVICE_ORDER) {
+      if (installedNames.size > 0 && !installedNames.has(svcName)) continue;
+      const mode = hadPnpOrAudioChange ? 'service_restart' : 'service_start';
+      actions.push({ type: mode, serviceName: svcName });
+    }
+    for (const auxSvc of ['DeviceAssociationService', 'Audiosrv']) {
+      if (installedNames.size > 0 && !installedNames.has(auxSvc)) continue;
+      if (stoppedNames.has(auxSvc) || hadPnpOrAudioChange) {
+        actions.push({ type: stoppedNames.has(auxSvc) ? 'service_start' : 'service_restart', serviceName: auxSvc });
+      }
     }
   }
 
-  if (assessment.policyChanges.length > 0) {
+  if ((assessment.policyChanges || []).length > 0) {
     actions.push({
       type: 'harden_security',
       keySize,
@@ -1350,31 +1725,91 @@ async function runAutoFixAll(customBaseDir, options = {}) {
     });
   }
 
-  // Strict idempotency: if 0 SAFE_AUTO changes are needed -> NO backup, NO writes!
-  if (actions.length === 0) {
+  // PnP- & Audio-Handle-Settle-Phase vor dem Verifizierungs-Re-Scan
+  const didMutatePnpOrServices =
+    hadPnpOrAudioChange || stoppedNames.size > 0 || needsRescan;
+  if (didMutatePnpOrServices && settleDelayMs > 0) {
+    actions.push({ type: 'settle_pnp', delayMs: settleDelayMs });
+  }
+
+  return { actions, healedCodeCount };
+}
+
+/**
+ * Pure, dependency-injected bounded convergence orchestrator (max. 3 passes).
+ * Guarantees:
+ *  - Stops immediately on 100% / 0 pending SAFE_AUTO items (strict idempotency on already-optimal systems).
+ *  - Retries up to MAX_CONVERGENCE_PASSES (3) when BT-Audio / A2DP / HFP handles or services remain < 100%.
+ *  - Hard stall-breaker: if open SAFE_AUTO count does NOT decrease between consecutive passes, stops immediately
+ *    and logs the exact blocking service/PnP-status/A2DP-HFP handle.
+ */
+async function runConvergencePasses({
+  scanFn,
+  executeBatchFn,
+  dryRun = false,
+  keySize = 16,
+  disableHandsFreeConflict = false,
+  settleDelayMs = PNP_SETTLE_DELAY_MS,
+  maxPasses = MAX_CONVERGENCE_PASSES,
+}) {
+  const safeMaxPasses = Math.max(1, Math.min(3, Number(maxPasses) || MAX_CONVERGENCE_PASSES));
+  const initialScan = await scanFn();
+  if (!initialScan || !initialScan.supported || initialScan.scanFailed) {
+    return {
+      success: false,
+      dryRun,
+      passesExecuted: 0,
+      beforeScan: initialScan,
+      afterScan: initialScan,
+      logs: initialScan && initialScan.log ? [initialScan.log] : [],
+      summary: (initialScan && initialScan.reason) || 'Windows-Systemscan fehlgeschlagen.',
+    };
+  }
+
+  const allLogs = [...(initialScan.log ? [initialScan.log] : [])];
+  let currentScan = initialScan;
+  let currentAssessment = evaluateSystemFindings(currentScan.scanData || {}, { keySize });
+
+  const initialDecisionLogs = currentAssessment.decisions.map((d) => ({
+    timestamp: nowStamp(),
+    command: `Assess[${d.category}] ${d.module}`,
+    returnCode: 0,
+    mode: d.category === 'WARN_MANUAL' ? 'WARN' : 'SCAN',
+    output: `${d.title} — ${d.reason}`,
+  }));
+  allLogs.push(...initialDecisionLogs);
+
+  const firstPlan = buildAutoFixPassActions(currentScan.scanData || {}, currentAssessment, {
+    keySize,
+    disableHandsFreeConflict,
+    settleDelayMs,
+  });
+
+  // Strict idempotency: 0 SAFE_AUTO changes -> 0 backups, 0 writes, 0 settle waits!
+  if (firstPlan.actions.length === 0) {
     const optimalLog = {
       timestamp: nowStamp(),
       command: 'EvaluateDecideAct.summary()',
       returnCode: 0,
       mode: 'SCAN',
       output:
-        assessment.warnManualCount > 0
-          ? `0 automatische Änderungen nötig (${assessment.warnManualCount} manuelle Hinweise vorhanden, kein Backup erstellt).`
+        currentAssessment.warnManualCount > 0
+          ? `0 automatische Änderungen nötig (${currentAssessment.warnManualCount} manuelle Hinweise vorhanden, kein Backup erstellt).`
           : 'System optimal — 0 Änderungen erforderlich (kein Backup und keine Registry-Schreibvorgänge ausgelöst).',
     };
-    const allLogs = [
-      ...(beforeScan.log ? [beforeScan.log] : []),
-      ...decisionLogs,
-      optimalLog,
-    ];
-    appendAuditLogFile(customBaseDir, allLogs);
+    allLogs.push(optimalLog);
     return {
       success: true,
       dryRun,
       executedCount: 0,
-      beforeScan,
-      afterScan: beforeScan,
-      assessment,
+      passesExecuted: 0,
+      stalled: false,
+      convergedToOptimal: true,
+      blockingReasons: [],
+      remainingDiagnostics: [],
+      beforeScan: initialScan,
+      afterScan: initialScan,
+      assessment: currentAssessment,
       counts: {
         removedGhosts: 0,
         freedComPorts: 0,
@@ -1384,41 +1819,315 @@ async function runAutoFixAll(customBaseDir, options = {}) {
       },
       logs: allLogs,
       summary:
-        assessment.warnManualCount > 0
-          ? `System geprüft: 0 automatische Eingriffe nötig, ${assessment.warnManualCount} Hinweis(e) zur manuellen Prüfung.`
+        currentAssessment.warnManualCount > 0
+          ? `System geprüft: 0 automatische Eingriffe nötig, ${currentAssessment.warnManualCount} Hinweis(e) zur manuellen Prüfung.`
           : 'System optimal — keine Änderungen notwendig.',
     };
   }
 
-  const repairRes = await runRepair(customBaseDir, {
-    reason: 'Auto-Engine-SafeAuto',
-    dryRun,
-    actions,
-  });
+  const totals = {
+    executedCount: 0,
+    removedGhosts: 0,
+    freedComPorts: 0,
+    healedProblemCodes: 0,
+    removedDrivers: 0,
+    hardenedPolicies: 0,
+  };
+  let backupFolder = null;
+  let restorePointStatus = null;
+  let passesExecuted = 0;
+  let stalled = false;
+  let lastBlockingReasons = [];
 
-  const afterScan = dryRun ? beforeScan : await scanWindowsSystem();
-  const combinedLogs = [
-    ...(beforeScan.log ? [beforeScan.log] : []),
-    ...decisionLogs,
-    ...(repairRes.logs || []),
-    ...(!dryRun && afterScan.log ? [afterScan.log] : []),
-  ];
-  appendAuditLogFile(customBaseDir, combinedLogs);
+  for (let pass = 1; pass <= safeMaxPasses; pass++) {
+    const plan =
+      pass === 1
+        ? firstPlan
+        : buildAutoFixPassActions(currentScan.scanData || {}, currentAssessment, {
+            keySize,
+            disableHandsFreeConflict,
+            settleDelayMs,
+          });
+
+    if (plan.actions.length === 0) {
+      break;
+    }
+
+    const openBeforePass = currentAssessment.safeAutoCount;
+    const scoreBeforePass = calculateScanHealthScore(currentScan.scanData || {}, currentAssessment);
+    allLogs.push({
+      timestamp: nowStamp(),
+      command: `AutoEngine.ConvergencePass(${pass}/${safeMaxPasses})`,
+      returnCode: 0,
+      mode: 'SCAN',
+      output: `Starte Durchlauf ${pass}/${safeMaxPasses}: Health=${scoreBeforePass}%, offene SAFE_AUTO-Punkte=${openBeforePass} (Ghosts=${currentAssessment.safeAutoGhosts.length}, Audio-Handles=${currentAssessment.openAudioGhosts.length}, Dienste=${currentAssessment.safeAutoServices.length}, Problemcodes=${plan.healedCodeCount}).`,
+    });
+
+    const repairRes = await executeBatchFn({
+      pass,
+      skipBackup: Boolean(backupFolder), // Maximal 1 Pflicht-Backup pro Lauf und NUR bei Registry-/PnP-/ComDB-Eingriffen
+      reason: `Auto-Engine-SafeAuto (Durchlauf ${pass}/${safeMaxPasses})`,
+      dryRun,
+      actions: plan.actions,
+    });
+    passesExecuted++;
+    allLogs.push(...(repairRes.logs || []));
+    if (!backupFolder && repairRes.backupFolder) backupFolder = repairRes.backupFolder;
+    if (!restorePointStatus && repairRes.restorePointStatus) restorePointStatus = repairRes.restorePointStatus;
+    const passSharedConflicts = Array.isArray(repairRes.sharedHostConflicts)
+      ? repairRes.sharedHostConflicts
+      : [];
+
+    totals.executedCount += Number(repairRes.executedCount || 0);
+    totals.removedGhosts += currentAssessment.safeAutoGhosts.length;
+    totals.freedComPorts += currentAssessment.safeAutoComPorts.length;
+    totals.healedProblemCodes += plan.healedCodeCount;
+    totals.hardenedPolicies += currentAssessment.policyChanges.length;
+
+    if (dryRun) {
+      break;
+    }
+
+    // Re-Scan nach abgeschlossener Settle-Phase
+    const nextScan = await scanFn();
+    if (!nextScan || !nextScan.supported || nextScan.scanFailed) {
+      allLogs.push({
+        timestamp: nowStamp(),
+        command: `VerifyScan(Pass ${pass})`,
+        returnCode: 1,
+        mode: 'WARN',
+        output: `Nachher-Scan nach Durchlauf ${pass} fehlgeschlagen: ${(nextScan && nextScan.reason) || 'Unbekannter Fehler'}`,
+      });
+      break;
+    }
+    if (nextScan.log) allLogs.push(nextScan.log);
+
+    currentScan = nextScan;
+    currentAssessment = evaluateSystemFindings(currentScan.scanData || {}, { keySize });
+    const openAfterPass = currentAssessment.safeAutoCount;
+    const scoreAfterPass = calculateScanHealthScore(currentScan.scanData || {}, currentAssessment);
+    const diagAfterPass = diagnoseRemainingIssues(currentScan.scanData || {}, currentAssessment);
+    lastBlockingReasons = Array.from(new Set([...passSharedConflicts, ...diagAfterPass]));
+
+    // Ziel erreicht: 100% und 0 offene SAFE_AUTO-Punkte -> sofort beenden
+    if (scoreAfterPass >= 100 && openAfterPass === 0) {
+      allLogs.push({
+        timestamp: nowStamp(),
+        command: `ConvergenceVerified(Pass ${pass}/${safeMaxPasses})`,
+        returnCode: 0,
+        mode: 'SCAN',
+        output: `Konvergenz erreicht nach Durchlauf ${pass}/${safeMaxPasses}: Health=100%, 0 offene SAFE_AUTO-Punkte (A2DP/HFP/Dienste vollständig bereit).`,
+      });
+      break;
+    }
+
+    // Punkt 4: Klare technische Diagnose bei Score < 100%
+    allLogs.push({
+      timestamp: nowStamp(),
+      command: `DiagnoseDeficits(Pass ${pass}/${safeMaxPasses}, Health=${scoreAfterPass}%)`,
+      returnCode: 0,
+      mode: 'WARN',
+      output:
+        lastBlockingReasons.length > 0
+          ? `Nach Durchlauf ${pass} noch unter 100 % (Health=${scoreAfterPass}%, offen=${openAfterPass}): ${lastBlockingReasons.join(' | ')}`
+          : `Nach Durchlauf ${pass} noch unter 100 % (Health=${scoreAfterPass}%, offen=${openAfterPass}).`,
+    });
+
+    // Harte Abbruchbedingung (Endlosschleifen-Schutz): Kein Fortschritt gegenüber vorherigem Durchlauf
+    if (openAfterPass >= openBeforePass) {
+      stalled = true;
+      allLogs.push({
+        timestamp: nowStamp(),
+        command: `ConvergenceStallBreaker(Pass ${pass}/${safeMaxPasses})`,
+        returnCode: 1,
+        mode: 'WARN',
+        output:
+          `Abbruch nach Durchlauf ${pass} (Endlosschleifen-Schutz: offene Punkte unverändert ${openBeforePass} → ${openAfterPass}). ` +
+          `Blockierende Ursache(n): ${lastBlockingReasons.join(' | ') || 'Keine weitere automatische Konvergenz möglich.'}`,
+      });
+      break;
+    }
+
+    if (pass < safeMaxPasses) {
+      allLogs.push({
+        timestamp: nowStamp(),
+        command: `ConvergenceRetryScheduled(Pass ${pass + 1}/${safeMaxPasses})`,
+        returnCode: 0,
+        mode: 'SCAN',
+        output: `Fortschritt erkannt (${openBeforePass} → ${openAfterPass} offen). Starte automatisch Konvergenz-Durchlauf ${pass + 1}/${safeMaxPasses}...`,
+      });
+    } else {
+      allLogs.push({
+        timestamp: nowStamp(),
+        command: `ConvergenceCapReached(${safeMaxPasses}/${safeMaxPasses})`,
+        returnCode: 1,
+        mode: 'WARN',
+        output: `Maximale Durchläufe (${safeMaxPasses}) erreicht (Health=${scoreAfterPass}%). Verbleibende Blocker: ${lastBlockingReasons.join(' | ')}`,
+      });
+    }
+  }
+
+  const finalScore = calculateScanHealthScore(currentScan.scanData || {}, currentAssessment);
+  const convergedToOptimal = !dryRun && finalScore >= 100 && currentAssessment.safeAutoCount === 0;
 
   return {
-    ...repairRes,
-    beforeScan,
-    afterScan,
-    assessment,
+    success: true,
+    dryRun,
+    backupFolder,
+    restorePointStatus,
+    executedCount: totals.executedCount,
+    passesExecuted,
+    stalled,
+    convergedToOptimal,
+    blockingReasons: lastBlockingReasons,
+    remainingDiagnostics: lastBlockingReasons,
+    beforeScan: initialScan,
+    afterScan: currentScan,
+    assessment: currentAssessment,
     counts: {
-      removedGhosts: assessment.safeAutoGhosts.length,
-      freedComPorts: assessment.safeAutoComPorts.length,
-      healedProblemCodes: healedCodeCount,
-      removedDrivers: 0, // Drivers remain WARN_MANUAL unless explicitly approved
-      hardenedPolicies: assessment.policyChanges.length,
+      removedGhosts: totals.removedGhosts,
+      freedComPorts: totals.freedComPorts,
+      healedProblemCodes: totals.healedProblemCodes,
+      removedDrivers: 0,
+      hardenedPolicies: totals.hardenedPolicies,
     },
-    logs: combinedLogs,
+    logs: allLogs,
+    summary: dryRun
+      ? `Dry-Run: ${totals.executedCount} Aktion(en) in Durchlauf 1 simuliert.`
+      : convergedToOptimal
+        ? `Auto-Engine konvergiert (Health 100 % nach ${passesExecuted} Durchlauf/Durchläufen, Backup: ${backupFolder || 'übersprungen — reiner Dienst-Eingriff'}).`
+        : stalled
+          ? `Auto-Engine nach Durchlauf ${passesExecuted} gestoppt (Health ${finalScore} %, kein weiterer Fortschritt): ${lastBlockingReasons[0] || 'Blocker im Log protokolliert.'}`
+          : `Auto-Engine nach ${passesExecuted} Durchläufen beendet (Health ${finalScore} %): ${lastBlockingReasons[0] || 'Details im Log.'}`,
   };
+}
+
+/**
+ * Paket 3 + Audio-Konvergenz-Fix: Evaluate -> Decide -> Act 1-Click Auto-Fix Engine.
+ * Deterministische BT-Audio-Dienstreihenfolge (bthserv -> BthAvctpSvc -> BTAGService + WaitForStatus 10s),
+ * 3s PnP/Handle-Settle-Phase und max. 3 Konvergenz-Durchläufe mit Stall-Breaker.
+ */
+async function runAutoFixAll(customBaseDir, options = {}) {
+  const dryRun = Boolean(options && options.dryRun);
+  const keySize = Number(options && options.keySize) === 7 ? 7 : 16;
+  const disableHandsFreeConflict = Boolean(options && options.disableHandsFreeConflict);
+
+  if (process.platform !== 'win32') {
+    return {
+      success: false,
+      dryRun,
+      logs: [
+        {
+          timestamp: nowStamp(),
+          command: 'platform-check',
+          returnCode: 1,
+          mode: 'WARN',
+          output: 'Direkter Live-Auto-Fix benötigt Windows 10 oder 11.',
+        },
+      ],
+      summary: 'Nur unter Windows ausführbar.',
+    };
+  }
+
+  const result = await runConvergencePasses({
+    scanFn: scanWindowsSystem,
+    executeBatchFn: async (batchReq) => {
+      if (batchReq.skipBackup) {
+        // Auf Folge-Durchläufen kein redundantes Backup erzeugen, Aktionen direkt ausführen
+        return runRepairNoBackup(customBaseDir, batchReq);
+      }
+      return runRepair(customBaseDir, batchReq);
+    },
+    dryRun,
+    keySize,
+    disableHandsFreeConflict,
+    settleDelayMs: options.settleDelayMs !== undefined ? options.settleDelayMs : PNP_SETTLE_DELAY_MS,
+    maxPasses: MAX_CONVERGENCE_PASSES,
+  });
+
+  appendAuditLogFile(customBaseDir, result.logs || []);
+  return result;
+}
+
+/**
+ * Internal helper for Convergence Pass 2..3 so no redundant backup folders are created
+ * while still executing the exact same sanitized actions.
+ */
+async function runRepairNoBackup(customBaseDir, request) {
+  const dryRun = Boolean(request && request.dryRun);
+  const actions = Array.isArray(request.actions) ? request.actions : [];
+  const logs = [];
+  const sharedHostConflicts = [];
+  let executedCount = 0;
+
+  for (const act of actions) {
+    if (!act || typeof act !== 'object') continue;
+    if (act.type === 'remove_device') {
+      const id = sanitizeInstanceId(act.instanceId);
+      const res = await runSafeCommand('pnputil.exe', ['/remove-device', id]);
+      logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+      executedCount++;
+    } else if (act.type === 'restart_device') {
+      const id = sanitizeInstanceId(act.instanceId);
+      const res = await runSafeCommand('pnputil.exe', ['/restart-device', id]);
+      logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+      executedCount++;
+    } else if (act.type === 'enable_device') {
+      const id = sanitizeInstanceId(act.instanceId);
+      const res = await runSafeCommand('pnputil.exe', ['/enable-device', id]);
+      logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+      executedCount++;
+    } else if (act.type === 'scan_devices') {
+      const res = await runSafeCommand('pnputil.exe', ['/scan-devices']);
+      logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+      executedCount++;
+    } else if (act.type === 'service_restart' || act.type === 'service_start') {
+      const svc = sanitizeServiceName(act.serviceName);
+      const svcRes = await ensureServiceRunningDeterministic(
+        svc,
+        act.type === 'service_start' ? 'start' : 'restart',
+        dryRun,
+        SERVICE_WAIT_TIMEOUT_SEC
+      );
+      logs.push(svcRes.log);
+      if (svcRes.sharedHostConflict) {
+        sharedHostConflicts.push(`${svc} hängt in geteiltem svchost — Neustart erforderlich`);
+      }
+      executedCount++;
+    } else if (act.type === 'settle_pnp') {
+      const delayMs = Math.max(0, Math.min(10000, Number(act.delayMs ?? PNP_SETTLE_DELAY_MS)));
+      await sleepMs(delayMs);
+      logs.push({
+        timestamp: nowStamp(),
+        command: `Start-Sleep -Milliseconds ${delayMs} (PnP- & Audio-Handle-Settle-Phase)`,
+        returnCode: 0,
+        mode: 'SCAN',
+        output: `Settle-Phase (${delayMs} ms) abgeschlossen — A2DP-, AVRCP- und HFP-Handles neu enumeriert.`,
+      });
+    } else if (act.type === 'harden_security') {
+      const currentPol = (await readCurrentBluetoothPolicies()).values;
+      const polRes = await enforceBluetoothPoliciesIdempotent(currentPol, act, dryRun);
+      logs.push(...polRes.logs);
+      if (polRes.changedCount > 0) executedCount++;
+    } else if (act.type === 'clear_com_ports' && Array.isArray(act.ports) && act.ports.length > 0) {
+      const ports = act.ports.map(sanitizeComPort);
+      const psCom = `
+$arbiter = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter'
+$raw = [byte[]](Get-ItemProperty -Path $arbiter -Name 'ComDB').ComDB
+foreach ($p in @(${ports.join(',')})) {
+  if ($p -le 2) { continue }
+  $b = [math]::Floor(($p - 1) / 8); $bit = ($p - 1) % 8
+  if ($b -lt $raw.Length) { $raw[$b] = $raw[$b] -band (-bnot (1 -shl $bit)) }
+}
+Set-ItemProperty -Path $arbiter -Name 'ComDB' -Value $raw -Type Binary
+`;
+      const res = await runPowerShellEncoded(psCom);
+      logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+      executedCount++;
+    }
+  }
+
+  return { success: true, dryRun, executedCount, sharedHostConflicts, logs };
 }
 
 async function rollbackSecurity(customBaseDir, options) {
@@ -1596,6 +2305,11 @@ module.exports = {
   TASK_NAME,
   POLICY_REG_KEY,
   UTF8_PS_PREAMBLE,
+  BT_AUDIO_SERVICE_ORDER,
+  ALL_BT_SERVICE_ORDER,
+  SERVICE_WAIT_TIMEOUT_SEC,
+  PNP_SETTLE_DELAY_MS,
+  MAX_CONVERGENCE_PASSES,
   sanitizeInstanceId,
   sanitizeOemInf,
   sanitizeComPort,
@@ -1604,6 +2318,13 @@ module.exports = {
   normalizeCimDriverPackages,
   computePolicyDiff,
   evaluateSystemFindings,
+  calculateScanHealthScore,
+  diagnoseRemainingIssues,
+  buildDeterministicServiceStartScript,
+  ensureServiceRunningDeterministic,
+  requiresSystemBackup,
+  buildAutoFixPassActions,
+  runConvergencePasses,
   checkIsAdmin,
   resolveSanizerDataRoot,
   resolveBackupsRoot,
