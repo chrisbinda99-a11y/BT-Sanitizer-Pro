@@ -213,6 +213,8 @@ const MUTATING_BACKUP_ACTION_TYPES = new Set([
   'harden_security',
   'disable_usb_selective_suspend',
   'disable_hfp_sco',
+  'enable_hfp_sco',
+  'clean_ble_cache',
 ]);
 
 function requiresSystemBackup(actions) {
@@ -408,6 +410,150 @@ async function ensureServiceRunningDeterministic(serviceName, mode = 'restart', 
   };
 }
 
+/**
+ * Deterministically stops a whitelisted Windows service, waits via WaitForStatus('Stopped', 10s),
+ * and guards against StopPending deadlocks on shared svchost.exe processes.
+ */
+function buildDeterministicServiceStopScript(serviceName, timeoutSec = SERVICE_WAIT_TIMEOUT_SEC) {
+  const safeSvc = sanitizeServiceName(serviceName);
+  const safeTimeout = Math.max(1, Math.min(30, Number(timeoutSec) || SERVICE_WAIT_TIMEOUT_SEC));
+  return `
+$ErrorActionPreference = 'Stop'
+$svcName = '${safeSvc}'
+$timeout = [TimeSpan]::FromSeconds(${safeTimeout})
+$stopPendingWait = [TimeSpan]::FromSeconds(5)
+$recoveredStopPendingPid = $null
+$svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if ($null -eq $svc) {
+  [PSCustomObject]@{ ok = $false; name = $svcName; status = 'Missing'; startType = 'Unknown'; pid = 0; sharedHostConflict = $false; sharedServices = @(); recoveredStopPendingPid = $null; error = "Dienst '$svcName' nicht auf diesem System installiert." } | ConvertTo-Json -Compress
+  exit 0
+}
+try {
+  $svc.Refresh()
+  if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+    try { $svc.WaitForStatus('Stopped', $timeout) } catch {}
+    $svc.Refresh()
+  }
+  if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) {
+    try { $svc.WaitForStatus('Stopped', $stopPendingWait) } catch {}
+    $svc.Refresh()
+  }
+  if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) {
+    $cimSvc = Get-CimInstance Win32_Service -Filter "Name='$svcName'" -ErrorAction SilentlyContinue
+    $svcPid = if ($cimSvc) { [int]$cimSvc.ProcessId } else { 0 }
+    $sharedSvcs = if ($svcPid -gt 0) {
+      @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { [int]$_.ProcessId -eq $svcPid })
+    } else {
+      @()
+    }
+    if ($svcPid -gt 0 -and $sharedSvcs.Count -eq 1) {
+      Stop-Process -Id $svcPid -Force -ErrorAction Stop
+      Start-Sleep -Milliseconds 1500
+      try { $svc.WaitForStatus('Stopped', $stopPendingWait) } catch {}
+      $svc.Refresh()
+      $recoveredStopPendingPid = $svcPid
+    } elseif ($svcPid -gt 0 -and $sharedSvcs.Count -gt 1) {
+      [PSCustomObject]@{
+        ok = $false
+        name = $svcName
+        status = $svc.Status.ToString()
+        startType = $svc.StartType.ToString()
+        pid = $svcPid
+        sharedHostConflict = $true
+        sharedServices = @($sharedSvcs | Select-Object -ExpandProperty Name)
+        recoveredStopPendingPid = $null
+        error = "$svcName hängt in geteiltem svchost — Neustart erforderlich"
+      } | ConvertTo-Json -Compress
+      exit 0
+    }
+  }
+  [PSCustomObject]@{
+    ok = ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped)
+    name = $svc.Name
+    status = $svc.Status.ToString()
+    startType = $svc.StartType.ToString()
+    pid = 0
+    sharedHostConflict = $false
+    sharedServices = @()
+    recoveredStopPendingPid = $recoveredStopPendingPid
+    error = $null
+  } | ConvertTo-Json -Compress
+} catch {
+  $svc.Refresh()
+  [PSCustomObject]@{
+    ok = $false
+    name = $svcName
+    status = $svc.Status.ToString()
+    startType = $svc.StartType.ToString()
+    pid = 0
+    sharedHostConflict = $false
+    sharedServices = @()
+    recoveredStopPendingPid = $recoveredStopPendingPid
+    error = $_.Exception.Message
+  } | ConvertTo-Json -Compress
+}
+`;
+}
+
+async function stopServiceDeterministic(serviceName, dryRun = false, timeoutSec = SERVICE_WAIT_TIMEOUT_SEC) {
+  const safeSvc = sanitizeServiceName(serviceName);
+  if (dryRun) {
+    return {
+      ok: true,
+      name: safeSvc,
+      status: 'Stopped',
+      sharedHostConflict: false,
+      recoveredStopPendingPid: null,
+      log: {
+        timestamp: nowStamp(),
+        command: `[DRY-RUN] Stop-Service ${safeSvc} -Force -> WaitForStatus('Stopped', ${timeoutSec}s)`,
+        returnCode: 0,
+        mode: 'DRY-RUN',
+        output: `Simuliert: Dienst ${safeSvc} würde sauber gestoppt (WaitForStatus 'Stopped', max. ${timeoutSec}s).`,
+      },
+    };
+  }
+
+  const ps = buildDeterministicServiceStopScript(safeSvc, timeoutSec);
+  const res = await runPowerShellEncoded(ps, (timeoutSec + 20) * 1000);
+  let parsed = null;
+  try {
+    parsed = res.stdout ? JSON.parse(res.stdout) : null;
+  } catch {
+    parsed = null;
+  }
+  const ok = Boolean(parsed && parsed.ok);
+  const finalStatus = parsed ? parsed.status : 'Unknown';
+  const sharedHostConflict = Boolean(parsed && parsed.sharedHostConflict);
+  const recoveredPid = parsed && parsed.recoveredStopPendingPid ? Number(parsed.recoveredStopPendingPid) : null;
+  const detailErr = parsed && parsed.error ? parsed.error : res.stderr || res.output;
+
+  const outputText = sharedHostConflict
+    ? `[WARN_MANUAL] ${safeSvc} hängt in geteiltem svchost — Neustart erforderlich`
+    : ok && recoveredPid
+      ? `[LIVE] Hung StopPending PID=${recoveredPid} isoliert beendet -> ${safeSvc} gestoppt`
+      : ok
+        ? `Dienst '${safeSvc}' verifiziert im Status 'Stopped'.`
+        : `Dienst '${safeSvc}' konnte nicht gestoppt werden (Aktuell=${finalStatus}): ${detailErr}`;
+
+  return {
+    ok,
+    name: safeSvc,
+    status: finalStatus,
+    sharedHostConflict,
+    recoveredStopPendingPid: recoveredPid,
+    error: ok ? null : detailErr,
+    log: {
+      timestamp: nowStamp(),
+      command: `Stop-Service ${safeSvc} -Force -> WaitForStatus('Stopped', ${timeoutSec}s)`,
+      returnCode: ok ? 0 : (res.returnCode || 1),
+      mode: ok ? 'LIVE' : 'WARN',
+      output: outputText,
+    },
+  };
+}
+
 async function checkIsAdmin() {
   if (process.platform !== 'win32') return false;
   const res = await runSafeCommand('fltmc.exe', [], 5000);
@@ -433,53 +579,98 @@ function compareVersions(a, b) {
  * Language-independent normalization of CIM Win32_PnPSignedDriver Bluetooth packages.
  * Never touches Windows inbox drivers (bth.inf, bthleenum.inf, etc.) or active bound drivers.
  */
-function normalizeCimDriverPackages(cimDrivers, activeDeviceIdsSet) {
-  if (!Array.isArray(cimDrivers)) return [];
+function normalizeCimDriverPackages(cimDrivers, activeDeviceIdsSet, storeDrivers = []) {
   const packages = [];
   const seenKey = new Set();
+  const activeInfSet = new Set();
 
-  for (const row of cimDrivers) {
-    if (!row || !row.InfName) continue;
-    const infLower = String(row.InfName).trim().toLowerCase();
-    const deviceId = String(row.DeviceID || '').trim();
-    const hardwareId = String(row.HardWareID || '').trim();
-    const version = String(row.DriverVersion || '—').trim();
-    const provider = String(row.DriverProviderName || 'Unbekannt').trim();
-    const deviceName = String(row.DeviceName || infLower).trim();
-    const date = String(row.DriverDate || '—').trim();
-    const isOem = OEM_INF_REGEX.test(infLower);
-    const inUse = deviceId.length > 0 && activeDeviceIdsSet.has(deviceId.toUpperCase());
+  if (Array.isArray(cimDrivers)) {
+    for (const row of cimDrivers) {
+      if (!row || !row.InfName) continue;
+      const infLower = String(row.InfName).trim().toLowerCase();
+      const deviceId = String(row.DeviceID || '').trim();
+      const hardwareId = String(row.HardWareID || '').trim();
+      const version = String(row.DriverVersion || '—').trim();
+      const provider = String(row.DriverProviderName || 'Unbekannt').trim();
+      const deviceName = String(row.DeviceName || infLower).trim();
+      const date = String(row.DriverDate || '—').trim();
+      const isOem = OEM_INF_REGEX.test(infLower);
+      const inUse = deviceId.length > 0 && activeDeviceIdsSet.has(deviceId.toUpperCase());
+      if (inUse) activeInfSet.add(infLower);
 
-    const dedupeKey = `${infLower}|${hardwareId.toUpperCase()}|${version}`;
-    if (seenKey.has(dedupeKey)) continue;
-    seenKey.add(dedupeKey);
+      const dedupeKey = `${infLower}|${hardwareId.toUpperCase()}|${version}`;
+      if (seenKey.has(dedupeKey)) continue;
+      seenKey.add(dedupeKey);
 
-    packages.push({
-      publishedName: infLower,
-      originalName: deviceName,
-      provider,
-      className: 'Bluetooth',
-      version,
-      date,
-      signer: provider,
-      hardwareId,
-      isOem,
-      inUse,
-      isOutdatedDuplicate: false,
-      supersededBy: null,
-    });
+      packages.push({
+        publishedName: infLower,
+        originalName: deviceName,
+        provider,
+        className: 'Bluetooth',
+        version,
+        date,
+        signer: provider,
+        hardwareId,
+        isOem,
+        inUse,
+        isOutdatedDuplicate: false,
+        supersededBy: null,
+      });
+    }
   }
 
-  // Group strictly by HardwareID to flag only genuinely superseded unused oem*.inf packages
-  const byHardware = new Map();
+  // Merge third-party OEM packages from Windows Driver Store (Get-WindowsDriver -Online)
+  // so unused superseded oem*.inf packages not bound to any PnP device are also surfaced.
+  if (Array.isArray(storeDrivers)) {
+    const knownInfs = new Set(packages.map((p) => p.publishedName));
+    for (const row of storeDrivers) {
+      if (!row || !row.Driver) continue;
+      const infLower = String(row.Driver).trim().toLowerCase();
+      if (!OEM_INF_REGEX.test(infLower) || knownInfs.has(infLower)) continue;
+      knownInfs.add(infLower);
+      const origRaw = String(row.OriginalFileName || infLower).trim();
+      const origBase = origRaw.split(/[\\/]/).pop() || origRaw;
+      const provider = String(row.ProviderName || 'Unbekannt').trim();
+      const version = String(row.Version || '—').trim();
+      const date = String(row.Date || '—').trim();
+      packages.push({
+        publishedName: infLower,
+        originalName: origBase,
+        provider,
+        className: 'Bluetooth',
+        version,
+        date,
+        signer: provider,
+        hardwareId: `${provider.toUpperCase()}::${origBase.toUpperCase()}`,
+        isOem: true,
+        inUse: activeInfSet.has(infLower),
+        isOutdatedDuplicate: false,
+        supersededBy: null,
+      });
+    }
+  }
+
+  // Group by HardwareID (or Provider + OriginalINF for store-only entries) to flag genuinely superseded unused oem*.inf packages
+  const byGroup = new Map();
   for (const pkg of packages) {
-    if (!pkg.hardwareId) continue;
-    const k = pkg.hardwareId.toUpperCase();
-    if (!byHardware.has(k)) byHardware.set(k, []);
-    byHardware.get(k).push(pkg);
+    const groupKey = pkg.hardwareId
+      ? pkg.hardwareId.toUpperCase()
+      : `${pkg.provider.toUpperCase()}::${pkg.originalName.toUpperCase()}`;
+    if (!groupKey) continue;
+    if (!byGroup.has(groupKey)) byGroup.set(groupKey, []);
+    byGroup.get(groupKey).push(pkg);
   }
 
-  for (const group of byHardware.values()) {
+  // Also compare unused store-only OEM packages against active packages from the same provider
+  const byProvider = new Map();
+  for (const pkg of packages) {
+    if (!pkg.isOem) continue;
+    const pKey = pkg.provider.toUpperCase();
+    if (!byProvider.has(pKey)) byProvider.set(pKey, []);
+    byProvider.get(pKey).push(pkg);
+  }
+
+  for (const group of byGroup.values()) {
     if (group.length < 2) continue;
     group.sort((a, b) => compareVersions(b.version, a.version));
     const newest = group[0];
@@ -492,6 +683,24 @@ function normalizeCimDriverPackages(cimDrivers, activeDeviceIdsSet) {
       ) {
         candidate.isOutdatedDuplicate = true;
         candidate.supersededBy = `${newest.publishedName} (v${newest.version})`;
+      }
+    }
+  }
+
+  for (const provGroup of byProvider.values()) {
+    const activeOnes = provGroup.filter((p) => p.inUse);
+    if (activeOnes.length === 0) continue;
+    activeOnes.sort((a, b) => compareVersions(b.version, a.version));
+    const newestActive = activeOnes[0];
+    for (const candidate of provGroup) {
+      if (
+        candidate.isOem &&
+        !candidate.inUse &&
+        !candidate.isOutdatedDuplicate &&
+        compareVersions(newestActive.version, candidate.version) > 0
+      ) {
+        candidate.isOutdatedDuplicate = true;
+        candidate.supersededBy = `${newestActive.publishedName} (v${newestActive.version})`;
       }
     }
   }
@@ -703,6 +912,112 @@ try {
 }
 
 /**
+ * Lists real backup snapshots stored under %LOCALAPPDATA%\Sanizer\backups (newest first).
+ */
+function listBackupRecords(customBaseDir) {
+  try {
+    const backupsRoot = resolveBackupsRoot(customBaseDir);
+    if (!fs.existsSync(backupsRoot)) return [];
+    const dirs = fs
+      .readdirSync(backupsRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort()
+      .reverse()
+      .slice(0, 25);
+
+    const records = [];
+    for (const dirName of dirs) {
+      const fullDir = path.join(backupsRoot, dirName);
+      let totalBytes = 0;
+      let regContent = '';
+      let jsonContent = '';
+      let reason = 'Automatischer Registry- & System-Snapshot';
+      let timestamp = dirName.replace('_', ' ');
+      let deviceCountBefore = 0;
+
+      const files = fs.readdirSync(fullDir, { withFileTypes: true }).filter((f) => f.isFile());
+      for (const f of files) {
+        const fp = path.join(fullDir, f.name);
+        try {
+          const st = fs.statSync(fp);
+          totalBytes += st.size;
+        } catch {
+          // ignore unreadable stat
+        }
+        if (f.name === 'pre_repair_snapshot.json') {
+          try {
+            jsonContent = fs.readFileSync(fp, 'utf8');
+            const meta = JSON.parse(jsonContent);
+            if (meta && meta.reason) reason = String(meta.reason);
+            if (meta && meta.exportedAt) timestamp = String(meta.exportedAt);
+            if (meta && typeof meta.deviceCountBefore === 'number') {
+              deviceCountBefore = meta.deviceCountBefore;
+            }
+          } catch {
+            // ignore corrupt json
+          }
+        } else if (f.name.endsWith('.reg') && !regContent) {
+          try {
+            const rawBuf = fs.readFileSync(fp);
+            // reg.exe exports UTF-16LE with BOM (FF FE)
+            regContent =
+              rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xfe
+                ? rawBuf.slice(2).toString('utf16le')
+                : rawBuf.toString('utf8');
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      records.push({
+        id: `disk-bak-${dirName}`,
+        timestamp,
+        folderName: dirName,
+        reason,
+        restorePointStatus: 'created',
+        deviceCountBefore,
+        regFileContent: regContent || `; Registry-Backup gespeichert in ${fullDir}`,
+        jsonSnapshotContent: jsonContent || JSON.stringify({ folderName: dirName, path: fullDir }, null, 2),
+        sizeKb: Math.max(1, Math.round(totalBytes / 1024)),
+      });
+    }
+    return records;
+  } catch {
+    return [];
+  }
+}
+
+async function createManualBackup(customBaseDir, options = {}) {
+  const dryRun = Boolean(options && options.dryRun);
+  const reason = String((options && options.reason) || 'Manueller Sicherheits-Snapshot');
+  if (process.platform !== 'win32') {
+    return {
+      ok: false,
+      logs: [],
+      backups: listBackupRecords(customBaseDir),
+      summary: 'Manuelle Windows-Registry-Backups benötigen Windows 10 oder 11.',
+    };
+  }
+  const backup = await createMandatoryBackup(customBaseDir, reason, dryRun, {
+    manual: true,
+    deviceCountBefore: Number(options && options.deviceCountBefore) || 0,
+  });
+  appendAuditLogFile(customBaseDir, backup.logs || []);
+  return {
+    ok: true,
+    folderName: backup.folderName,
+    restorePointStatus: backup.restorePointStatus,
+    logs: backup.logs || [],
+    backups: listBackupRecords(customBaseDir),
+    summary: dryRun
+      ? `Dry-Run: Backup-Snapshot (${backup.folderName}) simuliert.`
+      : `Echter Windows-Registry-Snapshot gespeichert unter ${backup.folderName}.`,
+  };
+}
+
+/**
  * Paket 1: UTF-8 PowerShell 5.1 scanner + language-independent CIM driver query +
  * paired BTHPORT MAC whitelist + explicit error reporting (never silently swallows errors).
  */
@@ -842,14 +1157,62 @@ $pol = if (Test-Path $policyPath) { Get-ItemProperty -Path $policyPath -ErrorAct
 $hfpPath = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\HandsFree'
 $hfp = if (Test-Path $hfpPath) { Get-ItemProperty -Path $hfpPath -ErrorAction SilentlyContinue } else { $null }
 
+$storeDrivers = @()
+try {
+  $storeDrivers = @(
+    Get-WindowsDriver -Online -ErrorAction Stop |
+    Where-Object { $_.ClassName -eq 'Bluetooth' -and $_.Driver -match '^oem\\d+\\.inf$' } |
+    ForEach-Object {
+      [PSCustomObject]@{
+        Driver = $_.Driver
+        OriginalFileName = $_.OriginalFileName
+        ProviderName = $_.ProviderName
+        ClassName = $_.ClassName
+        Version = [string]$_.Version
+        Date = if ($_.Date) { ([datetime]$_.Date).ToString('yyyy-MM-dd') } else { '—' }
+      }
+    }
+  )
+} catch {
+  # Get-WindowsDriver requires elevated Admin rights; CIM drivers remain available
+}
+
 $svcs = @(
+  $cimSvcMap = @{}
+  try {
+    Get-CimInstance Win32_Service -Filter "Name='bthserv' OR Name='BthAvctpSvc' OR Name='BTAGService' OR Name='DeviceAssociationService' OR Name='Audiosrv'" -ErrorAction SilentlyContinue | ForEach-Object {
+      $cimSvcMap[$_.Name] = [int]$_.ProcessId
+    }
+  } catch {}
   foreach ($svcName in @('bthserv','BthAvctpSvc','BTAGService','DeviceAssociationService','Audiosrv')) {
     $s = Get-Service -Name $svcName -ErrorAction SilentlyContinue
     if ($s) {
-      [PSCustomObject]@{ name = $s.Name; displayName = $s.DisplayName; status = $s.Status.ToString(); startType = $s.StartType.ToString() }
+      $realPid = if ($cimSvcMap.ContainsKey($s.Name) -and $cimSvcMap[$s.Name] -gt 0) { $cimSvcMap[$s.Name] } else { $null }
+      [PSCustomObject]@{ name = $s.Name; displayName = $s.DisplayName; status = $s.Status.ToString(); startType = $s.StartType.ToString(); pid = $realPid }
     }
   }
 )
+
+$usbSuspendOptimized = $true
+try {
+  $btHostUsb = @($pnp | Where-Object { $_.instanceId -match '^USB\\\\' -and $_.present })
+  foreach ($hostDev in $btHostUsb) {
+    $dpPath = "HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\$($hostDev.instanceId)\\Device Parameters"
+    if (Test-Path $dpPath) {
+      $dp = Get-ItemProperty -Path $dpPath -ErrorAction SilentlyContinue
+      if ($null -ne $dp.SelectiveSuspendEnabled -and [int]$dp.SelectiveSuspendEnabled -ne 0) { $usbSuspendOptimized = $false }
+      if ($null -ne $dp.AllowIdleIrpInD3 -and [int]$dp.AllowIdleIrpInD3 -ne 0) { $usbSuspendOptimized = $false }
+    }
+  }
+} catch {}
+
+$regStats = [PSCustomObject]@{
+  comDbExists = (Test-Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter')
+  bthportExists = (Test-Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices')
+  bthleCount = if (Test-Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\BTHLE\\Parameters') { @(Get-ChildItem -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\BTHLE\\Parameters' -ErrorAction SilentlyContinue).Count } else { 0 }
+  mmAudioRenderCount = if (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render') { @(Get-ChildItem -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render' -ErrorAction SilentlyContinue).Count } else { 0 }
+  policyExists = (Test-Path $policyPath)
+}
 
 $events = @(
   Get-WinEvent -FilterHashtable @{
@@ -878,6 +1241,7 @@ try {
 [PSCustomObject]@{
   pnp = @($pnp)
   cimDrivers = @($cimDrivers)
+  storeDrivers = @($storeDrivers)
   pairedMacs = @($pairedMacs)
   activePorts = @($activePorts)
   comdb = @($comdbBytes)
@@ -885,6 +1249,8 @@ try {
   services = @($svcs)
   events = @($events)
   errors = @($errors)
+  registryStats = $regStats
+  usbSelectiveSuspendOptimized = $usbSuspendOptimized
   systemRestoreEnabled = $restoreEnabled
   handsFreeScoDisabled = if ($hfp -and $null -ne $hfp.SCOEnabled) { ([int]$hfp.SCOEnabled) -eq 0 } else { $false }
   policy = if ($pol) {
@@ -948,8 +1314,13 @@ try {
       .filter((d) => d && d.instanceId && (d.present || d.status === 'OK'))
       .map((d) => String(d.instanceId).toUpperCase())
   );
-  const driverPackages = normalizeCimDriverPackages(parsed.cimDrivers || [], activeDeviceIdsSet);
+  const driverPackages = normalizeCimDriverPackages(
+    parsed.cimDrivers || [],
+    activeDeviceIdsSet,
+    parsed.storeDrivers || []
+  );
   const scanErrors = Array.isArray(parsed.errors) ? parsed.errors : [];
+  const diskBackups = listBackupRecords();
 
   return {
     supported: true,
@@ -960,15 +1331,16 @@ try {
     scanData: {
       ...parsed,
       driverPackages,
+      backups: diskBackups,
     },
     log: {
       timestamp: nowStamp(),
-      command: 'Get-PnpDevice -Class Bluetooth + Win32_PnPSignedDriver + ComDB + BTHPORT\\Devices (UTF-8)',
+      command: 'Get-PnpDevice + Win32_PnPSignedDriver + Get-WindowsDriver + Win32_Service + ComDB (UTF-8)',
       returnCode: scanErrors.length > 0 ? 1 : 0,
       mode: scanErrors.length > 0 ? 'WARN' : 'SCAN',
       output:
-        `Live-Windows-Scan abgeschlossen: ${pnpList.length} PnP-Instanzen, ${driverPackages.length} BT-Treiberpakete (CIM), ` +
-        `${(parsed.pairedMacs || []).length} gekoppelte MACs geschützt (Admin=${isAdmin ? 'Ja' : 'Nein'})` +
+        `Live-Windows-Scan abgeschlossen: ${pnpList.length} PnP-Instanzen, ${driverPackages.length} BT-Treiberpakete (CIM+Store), ` +
+        `${(parsed.pairedMacs || []).length} gekoppelte MACs geschützt, ${diskBackups.length} lokale Backups (Admin=${isAdmin ? 'Ja' : 'Nein'})` +
         (scanErrors.length > 0 ? ` | Teilfehler: ${scanErrors.join('; ')}` : '.'),
     },
   };
@@ -1412,8 +1784,21 @@ async function runRepair(customBaseDir, request) {
   logs.push(...backup.logs);
 
   let executedCount = 0;
+  let succeededCount = 0;
+  let failedCount = 0;
+  const failedActions = [];
   let policyEnforcedInBatch = false;
   const sharedHostConflicts = [];
+
+  const recordOutcome = (ok, label) => {
+    executedCount++;
+    if (ok) {
+      succeededCount++;
+    } else {
+      failedCount++;
+      failedActions.push(label);
+    }
+  };
 
   for (const act of actions) {
     if (!act || typeof act !== 'object') continue;
@@ -1428,11 +1813,17 @@ async function runRepair(customBaseDir, request) {
           mode: 'DRY-RUN',
           output: `Simuliert: Verwaiste PnP-Instanz ${id} würde entfernt.`,
         });
+        recordOutcome(true, `remove_device(${id})`);
       } else {
-        const res = await runSafeCommand('pnputil.exe', ['/remove-device', id]);
+        let res = await runSafeCommand('pnputil.exe', ['/remove-device', id]);
+        if (res.returnCode !== 0) {
+          // Fallback with /subtree for parent/child audio/profile phantom handles on Windows 11
+          const subRes = await runSafeCommand('pnputil.exe', ['/remove-device', id, '/subtree']);
+          if (subRes.returnCode === 0) res = subRes;
+        }
         logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+        recordOutcome(res.returnCode === 0, `remove_device(${id}): RC=${res.returnCode}`);
       }
-      executedCount++;
     } else if (act.type === 'restart_device') {
       const id = sanitizeInstanceId(act.instanceId);
       if (dryRun) {
@@ -1443,11 +1834,12 @@ async function runRepair(customBaseDir, request) {
           mode: 'DRY-RUN',
           output: `Simuliert: Gerät ${id} würde neu gestartet.`,
         });
+        recordOutcome(true, `restart_device(${id})`);
       } else {
         const res = await runSafeCommand('pnputil.exe', ['/restart-device', id]);
         logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+        recordOutcome(res.returnCode === 0, `restart_device(${id}): RC=${res.returnCode}`);
       }
-      executedCount++;
     } else if (act.type === 'enable_device') {
       const id = sanitizeInstanceId(act.instanceId);
       if (dryRun) {
@@ -1458,11 +1850,12 @@ async function runRepair(customBaseDir, request) {
           mode: 'DRY-RUN',
           output: `Simuliert: Gerät ${id} würde aktiviert.`,
         });
+        recordOutcome(true, `enable_device(${id})`);
       } else {
         const res = await runSafeCommand('pnputil.exe', ['/enable-device', id]);
         logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+        recordOutcome(res.returnCode === 0, `enable_device(${id}): RC=${res.returnCode}`);
       }
-      executedCount++;
     } else if (act.type === 'scan_devices') {
       if (dryRun) {
         logs.push({
@@ -1472,11 +1865,12 @@ async function runRepair(customBaseDir, request) {
           mode: 'DRY-RUN',
           output: 'Simuliert: PnP-Hardware-Rescan würde ausgeführt.',
         });
+        recordOutcome(true, 'scan_devices');
       } else {
         const res = await runSafeCommand('pnputil.exe', ['/scan-devices']);
         logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+        recordOutcome(res.returnCode === 0, `scan_devices: RC=${res.returnCode}`);
       }
-      executedCount++;
     } else if (act.type === 'delete_driver') {
       const inf = sanitizeOemInf(act.publishedName);
       if (dryRun) {
@@ -1487,11 +1881,12 @@ async function runRepair(customBaseDir, request) {
           mode: 'DRY-RUN',
           output: `Simuliert: Veraltetes Treiberpaket ${inf} würde ohne /force entfernt.`,
         });
+        recordOutcome(true, `delete_driver(${inf})`);
       } else {
         const res = await runSafeCommand('pnputil.exe', ['/delete-driver', inf]);
         logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+        recordOutcome(res.returnCode === 0, `delete_driver(${inf}): RC=${res.returnCode}`);
       }
-      executedCount++;
     } else if (act.type === 'service_restart' || act.type === 'service_start') {
       const svc = sanitizeServiceName(act.serviceName);
       const svcMode = act.type === 'service_start' ? 'start' : 'restart';
@@ -1500,7 +1895,15 @@ async function runRepair(customBaseDir, request) {
       if (svcRes.sharedHostConflict) {
         sharedHostConflicts.push(`${svc} hängt in geteiltem svchost — Neustart erforderlich`);
       }
-      executedCount++;
+      recordOutcome(svcRes.ok, `${act.type}(${svc}): ${svcRes.error || svcRes.status}`);
+    } else if (act.type === 'service_stop') {
+      const svc = sanitizeServiceName(act.serviceName);
+      const svcRes = await stopServiceDeterministic(svc, dryRun, SERVICE_WAIT_TIMEOUT_SEC);
+      logs.push(svcRes.log);
+      if (svcRes.sharedHostConflict) {
+        sharedHostConflicts.push(`${svc} hängt in geteiltem svchost — Neustart erforderlich`);
+      }
+      recordOutcome(svcRes.ok, `service_stop(${svc}): ${svcRes.error || svcRes.status}`);
     } else if (act.type === 'settle_pnp') {
       const delayMs = Math.max(0, Math.min(10000, Number(act.delayMs ?? PNP_SETTLE_DELAY_MS)));
       if (dryRun) {
@@ -1531,35 +1934,47 @@ async function runRepair(customBaseDir, request) {
           mode: 'DRY-RUN',
           output: `Simuliert: USB Selective Suspend für ${id} würde deaktiviert.`,
         });
+        recordOutcome(true, `disable_usb_selective_suspend(${id})`);
       } else {
         const psUsb = `
 $regDev = "HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\${id}\\Device Parameters"
 if (Test-Path $regDev) {
-  Set-ItemProperty -Path $regDev -Name 'AllowIdleIrpInD3' -Value 0 -Type DWord -ErrorAction SilentlyContinue
-  Set-ItemProperty -Path $regDev -Name 'SelectiveSuspendEnabled' -Value 0 -Type DWord -ErrorAction SilentlyContinue
-  Set-ItemProperty -Path $regDev -Name 'EnhancedPowerManagementEnabled' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+  Set-ItemProperty -Path $regDev -Name 'AllowIdleIrpInD3' -Value 0 -Type DWord -ErrorAction Stop
+  Set-ItemProperty -Path $regDev -Name 'SelectiveSuspendEnabled' -Value 0 -Type DWord -ErrorAction Stop
+  Set-ItemProperty -Path $regDev -Name 'EnhancedPowerManagementEnabled' -Value 0 -Type DWord -ErrorAction Stop
+  Set-ItemProperty -Path $regDev -Name 'DeviceSelectiveSuspended' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+  Write-Output 'USB_POWER_OK'
+} else {
+  Write-Output 'USB_KEY_NOT_FOUND'
 }
 `;
         const res = await runPowerShellEncoded(psUsb);
+        const ok = res.returnCode === 0 && (res.stdout.includes('USB_POWER_OK') || res.stdout.includes('USB_KEY_NOT_FOUND'));
         logs.push({
           timestamp: nowStamp(),
-          command: `Set-ItemProperty AllowIdleIrpInD3=0 (${id})`,
-          returnCode: res.returnCode,
-          mode: res.returnCode === 0 ? 'LIVE' : 'WARN',
-          output: res.returnCode === 0 ? 'USB-Selektives-Energiesparen für Bluetooth-Controller deaktiviert.' : res.output,
+          command: `Set-ItemProperty AllowIdleIrpInD3=0, SelectiveSuspendEnabled=0 (${id})`,
+          returnCode: ok ? 0 : (res.returnCode || 1),
+          mode: ok ? 'LIVE' : 'WARN',
+          output: res.stdout.includes('USB_POWER_OK')
+            ? 'USB-Selektives-Energiesparen für Bluetooth-Controller dauerhaft deaktiviert.'
+            : res.stdout.includes('USB_KEY_NOT_FOUND')
+              ? 'Geräte-Parameterpfad nicht vorhanden (kein USB-Hub-Energiespar-Knoten für diese Instanz).'
+              : res.output,
         });
+        recordOutcome(ok, `disable_usb_selective_suspend(${id})`);
       }
-      executedCount++;
-    } else if (act.type === 'disable_hfp_sco') {
+    } else if (act.type === 'disable_hfp_sco' || act.type === 'enable_hfp_sco') {
       const hfpKey = 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\HandsFree';
+      const targetVal = act.type === 'disable_hfp_sco' ? '0' : '1';
       if (dryRun) {
         logs.push({
           timestamp: nowStamp(),
-          command: `[DRY-RUN] reg.exe add "${hfpKey}" /v SCOEnabled /t REG_DWORD /d 0 /f`,
+          command: `[DRY-RUN] reg.exe add "${hfpKey}" /v SCOEnabled /t REG_DWORD /d ${targetVal} /f`,
           returnCode: 0,
           mode: 'DRY-RUN',
-          output: 'Simuliert: Hands-Free SCOEnabled=0 würde gesetzt.',
+          output: `Simuliert: Hands-Free SCOEnabled=${targetVal} würde gesetzt.`,
         });
+        recordOutcome(true, act.type);
       } else {
         const res = await runSafeCommand('reg.exe', [
           'add',
@@ -1569,12 +1984,58 @@ if (Test-Path $regDev) {
           '/t',
           'REG_DWORD',
           '/d',
-          '0',
+          targetVal,
           '/f',
         ]);
         logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+        recordOutcome(res.returnCode === 0, `${act.type}: RC=${res.returnCode}`);
       }
-      executedCount++;
+    } else if (act.type === 'clean_ble_cache') {
+      if (dryRun) {
+        logs.push({
+          timestamp: nowStamp(),
+          command: '[DRY-RUN] BLE GATT Cache Hygiene (nur nicht gekoppelte verwaiste Knoten)',
+          returnCode: 0,
+          mode: 'DRY-RUN',
+          output: 'Simuliert: Verwaiste BLE-GATT-Cache-Reste (nicht in BTHPORT\\Devices gekoppelt) würden bereinigt.',
+        });
+        recordOutcome(true, 'clean_ble_cache');
+      } else {
+        const psBle = `
+$ErrorActionPreference = 'SilentlyContinue'
+$paired = @{}
+$bthDevKey = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices'
+if (Test-Path $bthDevKey) {
+  Get-ChildItem -Path $bthDevKey | ForEach-Object { $paired[$_.PSChildName.ToUpper()] = $true }
+}
+$removed = 0
+$gattRoot = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\BTHLE\\Parameters\\Devices'
+if (Test-Path $gattRoot) {
+  Get-ChildItem -Path $gattRoot | ForEach-Object {
+    $mac = $_.PSChildName.ToUpper() -replace '[^0-9A-F]', ''
+    if ($mac.Length -eq 12 -and -not $paired.ContainsKey($mac)) {
+      Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+      $removed++
+    }
+  }
+}
+Write-Output "BLE_CACHE_CLEANED=$removed"
+`;
+        const res = await runPowerShellEncoded(psBle);
+        const ok = res.returnCode === 0;
+        const m = res.stdout.match(/BLE_CACHE_CLEANED=(\d+)/);
+        const cnt = m ? Number(m[1]) : 0;
+        logs.push({
+          timestamp: nowStamp(),
+          command: 'BLE GATT Cache Hygiene (BTHLE\\Parameters\\Devices — Paired Whitelist geschützt)',
+          returnCode: res.returnCode,
+          mode: ok ? 'LIVE' : 'WARN',
+          output: ok
+            ? `${cnt} verwaiste(r) ungekoppelte(r) BLE-GATT-Cache-Knoten entfernt (gekoppelte Geräte strikt geschützt).`
+            : res.output,
+        });
+        recordOutcome(ok, `clean_ble_cache: RC=${res.returnCode}`);
+      }
     } else if (act.type === 'clear_com_ports') {
       const ports = Array.isArray(act.ports) ? act.ports.map(sanitizeComPort) : [];
       if (ports.length > 0) {
@@ -1587,8 +2048,10 @@ if (Test-Path $regDev) {
             mode: 'DRY-RUN',
             output: `Simuliert: ComDB-Bits für ${ports.length} verwaiste BT-Ports würden zurückgesetzt.`,
           });
+          recordOutcome(true, `clear_com_ports(${ports.length})`);
         } else {
           const psCom = `
+$ErrorActionPreference = 'Stop'
 $arbiter = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter'
 $serial = Get-ItemProperty -Path 'HKLM:\\HARDWARE\\DEVICEMAP\\SERIALCOMM' -ErrorAction SilentlyContinue
 $active = @{}
@@ -1599,18 +2062,23 @@ Get-PnpDevice -Class Ports -ErrorAction SilentlyContinue | Where-Object { $_.Pre
   if ($_.FriendlyName -match '\\(COM(\\d+)\\)') { $active["COM$($matches[1])"] = $true }
 }
 $raw = [byte[]](Get-ItemProperty -Path $arbiter -Name 'ComDB').ComDB
+$cleared = @()
 foreach ($p in @(${portList})) {
   if ($p -le 2 -or $active.ContainsKey("COM$p")) { continue }
   $b = [math]::Floor(($p - 1) / 8)
   $bit = ($p - 1) % 8
-  if ($b -lt $raw.Length) { $raw[$b] = $raw[$b] -band (-bnot (1 -shl $bit)) }
+  if ($b -lt $raw.Length) {
+    $raw[$b] = $raw[$b] -band (-bnot (1 -shl $bit))
+    $cleared += "COM$p"
+  }
 }
 Set-ItemProperty -Path $arbiter -Name 'ComDB' -Value $raw -Type Binary
+Write-Output ("COMDB_CLEARED=" + ($cleared -join ','))
 `;
           const res = await runPowerShellEncoded(psCom);
           logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+          recordOutcome(res.returnCode === 0, `clear_com_ports: RC=${res.returnCode}`);
         }
-        executedCount++;
       }
     } else if (act.type === 'harden_security') {
       // Single Source of Truth + guard against duplicate policy enforcement in same batch
@@ -1622,25 +2090,34 @@ Set-ItemProperty -Path $arbiter -Name 'ComDB' -Value $raw -Type Binary
         dryRun
       );
       logs.push(...polRes.logs);
-      if (polRes.changedCount > 0) executedCount++;
+      const anyPolicyFailed = polRes.logs.some((l) => l.returnCode !== 0);
+      if (polRes.changedCount > 0 || anyPolicyFailed) {
+        recordOutcome(!anyPolicyFailed, 'harden_security');
+      }
     }
   }
 
   appendAuditLogFile(customBaseDir, logs);
+  const allOk = failedCount === 0;
 
   return {
-    success: true,
+    success: allOk,
     dryRun,
     backupFolder: backup.folderName,
     restorePointStatus: backup.restorePointStatus,
     executedCount,
+    succeededCount,
+    failedCount,
+    failedActions,
     sharedHostConflicts,
     logs,
     summary: dryRun
       ? `Dry-Run: ${executedCount} Reparatur-Aktion(en) simuliert.`
-      : backup.folderName
-        ? `${executedCount} Reparatur-Aktion(en) ausgeführt (Backup: ${backup.folderName}).`
-        : `${executedCount} Dienst-Aktion(en) ausgeführt (kein Registry-Eingriff — Backup übersprungen).`,
+      : !allOk
+        ? `${succeededCount}/${executedCount} Aktionen erfolgreich, ${failedCount} fehlgeschlagen (${failedActions[0] || 'Details in der Konsole'}).`
+        : backup.folderName
+          ? `${succeededCount} Reparatur-Aktion(en) real ausgeführt (Backup: ${backup.folderName}).`
+          : `${succeededCount} Dienst-Aktion(en) real ausgeführt (kein Registry-Eingriff — Backup übersprungen).`,
   };
 }
 
@@ -2058,29 +2535,58 @@ async function runRepairNoBackup(customBaseDir, request) {
   const actions = Array.isArray(request.actions) ? request.actions : [];
   const logs = [];
   const sharedHostConflicts = [];
+  const failedActions = [];
   let executedCount = 0;
+  let succeededCount = 0;
+  let failedCount = 0;
+
+  const track = (ok, label) => {
+    executedCount++;
+    if (ok) succeededCount++;
+    else {
+      failedCount++;
+      failedActions.push(label);
+    }
+  };
 
   for (const act of actions) {
     if (!act || typeof act !== 'object') continue;
     if (act.type === 'remove_device') {
       const id = sanitizeInstanceId(act.instanceId);
-      const res = await runSafeCommand('pnputil.exe', ['/remove-device', id]);
+      let res = await runSafeCommand('pnputil.exe', ['/remove-device', id]);
+      if (res.returnCode !== 0) {
+        const subRes = await runSafeCommand('pnputil.exe', ['/remove-device', id, '/subtree']);
+        if (subRes.returnCode === 0) res = subRes;
+      }
       logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
-      executedCount++;
+      track(res.returnCode === 0, `remove_device(${id})`);
     } else if (act.type === 'restart_device') {
       const id = sanitizeInstanceId(act.instanceId);
       const res = await runSafeCommand('pnputil.exe', ['/restart-device', id]);
       logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
-      executedCount++;
+      track(res.returnCode === 0, `restart_device(${id})`);
     } else if (act.type === 'enable_device') {
       const id = sanitizeInstanceId(act.instanceId);
       const res = await runSafeCommand('pnputil.exe', ['/enable-device', id]);
       logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
-      executedCount++;
+      track(res.returnCode === 0, `enable_device(${id})`);
     } else if (act.type === 'scan_devices') {
       const res = await runSafeCommand('pnputil.exe', ['/scan-devices']);
       logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
-      executedCount++;
+      track(res.returnCode === 0, 'scan_devices');
+    } else if (act.type === 'disable_usb_selective_suspend') {
+      const id = sanitizeInstanceId(act.instanceId);
+      const psUsb = `
+$regDev = "HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\${id}\\Device Parameters"
+if (Test-Path $regDev) {
+  Set-ItemProperty -Path $regDev -Name 'AllowIdleIrpInD3' -Value 0 -Type DWord -ErrorAction Stop
+  Set-ItemProperty -Path $regDev -Name 'SelectiveSuspendEnabled' -Value 0 -Type DWord -ErrorAction Stop
+  Set-ItemProperty -Path $regDev -Name 'EnhancedPowerManagementEnabled' -Value 0 -Type DWord -ErrorAction Stop
+}
+`;
+      const res = await runPowerShellEncoded(psUsb);
+      logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
+      track(res.returnCode === 0, `disable_usb_selective_suspend(${id})`);
     } else if (act.type === 'service_restart' || act.type === 'service_start') {
       const svc = sanitizeServiceName(act.serviceName);
       const svcRes = await ensureServiceRunningDeterministic(
@@ -2093,7 +2599,7 @@ async function runRepairNoBackup(customBaseDir, request) {
       if (svcRes.sharedHostConflict) {
         sharedHostConflicts.push(`${svc} hängt in geteiltem svchost — Neustart erforderlich`);
       }
-      executedCount++;
+      track(svcRes.ok, `${act.type}(${svc})`);
     } else if (act.type === 'settle_pnp') {
       const delayMs = Math.max(0, Math.min(10000, Number(act.delayMs ?? PNP_SETTLE_DELAY_MS)));
       await sleepMs(delayMs);
@@ -2108,10 +2614,12 @@ async function runRepairNoBackup(customBaseDir, request) {
       const currentPol = (await readCurrentBluetoothPolicies()).values;
       const polRes = await enforceBluetoothPoliciesIdempotent(currentPol, act, dryRun);
       logs.push(...polRes.logs);
-      if (polRes.changedCount > 0) executedCount++;
+      const anyFailed = polRes.logs.some((l) => l.returnCode !== 0);
+      if (polRes.changedCount > 0 || anyFailed) track(!anyFailed, 'harden_security');
     } else if (act.type === 'clear_com_ports' && Array.isArray(act.ports) && act.ports.length > 0) {
       const ports = act.ports.map(sanitizeComPort);
       const psCom = `
+$ErrorActionPreference = 'Stop'
 $arbiter = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter'
 $raw = [byte[]](Get-ItemProperty -Path $arbiter -Name 'ComDB').ComDB
 foreach ($p in @(${ports.join(',')})) {
@@ -2123,11 +2631,20 @@ Set-ItemProperty -Path $arbiter -Name 'ComDB' -Value $raw -Type Binary
 `;
       const res = await runPowerShellEncoded(psCom);
       logs.push({ timestamp: nowStamp(), ...res, mode: res.returnCode === 0 ? 'LIVE' : 'WARN' });
-      executedCount++;
+      track(res.returnCode === 0, 'clear_com_ports');
     }
   }
 
-  return { success: true, dryRun, executedCount, sharedHostConflicts, logs };
+  return {
+    success: failedCount === 0,
+    dryRun,
+    executedCount,
+    succeededCount,
+    failedCount,
+    failedActions,
+    sharedHostConflicts,
+    logs,
+  };
 }
 
 async function rollbackSecurity(customBaseDir, options) {
@@ -2322,6 +2839,8 @@ module.exports = {
   diagnoseRemainingIssues,
   buildDeterministicServiceStartScript,
   ensureServiceRunningDeterministic,
+  buildDeterministicServiceStopScript,
+  stopServiceDeterministic,
   requiresSystemBackup,
   buildAutoFixPassActions,
   runConvergencePasses,
@@ -2331,6 +2850,8 @@ module.exports = {
   resolveLogsRoot,
   resolveConfigPath,
   getLatestLogFile,
+  listBackupRecords,
+  createManualBackup,
   scanWindowsSystem,
   readCurrentBluetoothPolicies,
   enforceBluetoothPoliciesIdempotent,

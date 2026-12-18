@@ -2,14 +2,16 @@
 // Copyright (c) 2026 Tiktakticus
 // https://github.com/chrisbinda99-a11y/bt-sanitizer-pro
 
-const { app, BrowserWindow, ipcMain, Menu, nativeImage, Notification, shell, Tray } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, nativeImage, Notification, protocol, shell, Tray } = require('electron');
+const fs = require('node:fs');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
 const pkg = require('../package.json');
 const {
   checkIsAdmin,
+  createManualBackup,
   getAutostartStatus,
   getLatestLogFile,
+  listBackupRecords,
   resolveBackupsRoot,
   resolveLogsRoot,
   rollbackSecurity,
@@ -22,6 +24,24 @@ const {
 
 const APP_TITLE =
   (pkg.build && pkg.build.productName) || pkg.productName || pkg.name || 'BT-Sanitizer Pro';
+const APP_PROTOCOL_SCHEME = 'app';
+const APP_PROTOCOL_HOST = 'bt-sanitizer-pro';
+const APP_ORIGIN = `${APP_PROTOCOL_SCHEME}://${APP_PROTOCOL_HOST}`;
+const APP_INDEX_URL = `${APP_ORIGIN}/index.html`;
+
+if (protocol && typeof protocol.registerSchemesAsPrivileged === 'function') {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: APP_PROTOCOL_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
+      },
+    },
+  ]);
+}
 
 const argv = process.argv.slice(1);
 const FLAG_HELP = argv.includes('--help') || argv.includes('-h');
@@ -43,6 +63,119 @@ function isSafeExternalHttpsUrl(rawUrl) {
   } catch {
     return false;
   }
+}
+
+function getMimeType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const mimeMap = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.cjs': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.ico': 'image/x-icon',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+    '.txt': 'text/plain; charset=utf-8',
+    '.map': 'application/json; charset=utf-8',
+  };
+  return mimeMap[ext] || 'application/octet-stream';
+}
+
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function appendRendererErrorLog(message) {
+  try {
+    const logsDir = resolveLogsRoot();
+    fs.mkdirSync(logsDir, { recursive: true });
+    const logPath = path.join(logsDir, 'renderer-error.log');
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`, 'utf8');
+  } catch {
+    // Logging must never crash the main process
+  }
+}
+
+function buildFallbackErrorHtml(heading, detail) {
+  const safeHeading = escapeHtml(heading);
+  const safeDetail = escapeHtml(detail);
+  return `<!doctype html>
+<html lang="de">
+<head><meta charset="utf-8" /><title>${escapeHtml(APP_TITLE)}</title></head>
+<body style="margin:0;background:#0B0F17;color:#E6ECF5;font-family:'Segoe UI',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box;">
+  <div style="max-width:560px;width:100%;background:#141A26;border:1px solid #3A2229;border-radius:10px;padding:24px;">
+    <h1 style="margin:0 0 8px 0;font-size:17px;color:#F87171;">${safeHeading}</h1>
+    <p style="margin:0 0 14px 0;font-size:13px;color:#9AA8BF;line-height:1.5;">Die Oberfläche konnte nicht vollständig geladen werden. Details wurden im Log-Ordner (%LOCALAPPDATA%\\Sanizer\\logs) gespeichert.</p>
+    <pre style="margin:0 0 16px 0;padding:12px;background:#0B0F17;border:1px solid #243148;border-radius:6px;font-size:12px;color:#FCA5A5;white-space:pre-wrap;word-break:break-word;">${safeDetail}</pre>
+    <button type="button" onclick="window.location.href='${APP_INDEX_URL}'" style="padding:8px 14px;background:#2B7FFF;color:#fff;border:0;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;">Erneut laden</button>
+  </div>
+</body>
+</html>`;
+}
+
+function registerAppProtocol() {
+  const distRoot = path.resolve(__dirname, '../dist');
+  protocol.handle(APP_PROTOCOL_SCHEME, async (request) => {
+    try {
+      const reqUrl = new URL(request.url);
+      if (reqUrl.host !== APP_PROTOCOL_HOST) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      let relPath = decodeURIComponent(reqUrl.pathname || '/');
+      if (relPath === '/' || relPath === '') {
+        relPath = '/index.html';
+      }
+      const safeRel = relPath.replace(/^\/+/, '');
+      const resolved = path.resolve(distRoot, safeRel);
+      const isInsideDist =
+        resolved === distRoot || resolved.startsWith(`${distRoot}${path.sep}`);
+      if (!isInsideDist) {
+        return new Response('Forbidden', { status: 403 });
+      }
+
+      let targetPath = resolved;
+      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+        if (!path.extname(safeRel)) {
+          targetPath = path.join(distRoot, 'index.html');
+        } else {
+          appendRendererErrorLog(`Asset nicht gefunden: ${safeRel}`);
+          return new Response('Not Found', { status: 404 });
+        }
+      }
+
+      if (!fs.existsSync(targetPath)) {
+        appendRendererErrorLog(`dist/index.html fehlt unter ${distRoot}`);
+        return new Response(
+          buildFallbackErrorHtml(
+            'Build-Artefakte fehlen (dist/index.html)',
+            `Erwarteter Pfad: ${path.join(distRoot, 'index.html')}`
+          ),
+          { status: 500, headers: { 'content-type': 'text/html; charset=utf-8' } }
+        );
+      }
+
+      const data = await fs.promises.readFile(targetPath);
+      return new Response(data, {
+        status: 200,
+        headers: { 'content-type': getMimeType(targetPath) },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendRendererErrorLog(`Protocol handler error for ${request.url}: ${msg}`);
+      return new Response('Internal Server Error', { status: 500 });
+    }
+  });
 }
 
 function printCliHelp() {
@@ -187,18 +320,28 @@ function rebuildTrayMenu() {
   tray.setContextMenu(menu);
 }
 
-async function setupTray() {
+function setupTray() {
   if (tray) return;
   try {
-    const status = await getAutostartStatus();
-    autostartEnabledCache = Boolean(status.enabled);
-  } catch {
-    autostartEnabledCache = false;
+    tray = new Tray(createTrayStatusIcon(currentTrayStatus));
+    tray.on('double-click', () => showMainWindowAndFocus());
+    updateTrayAppearance('green', 'Bereit');
+    rebuildTrayMenu();
+
+    // Refresh autostart checkbox asynchronously so PowerShell never blocks window creation
+    void getAutostartStatus()
+      .then((status) => {
+        autostartEnabledCache = Boolean(status && status.enabled);
+        rebuildTrayMenu();
+      })
+      .catch(() => {
+        autostartEnabledCache = false;
+      });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendRendererErrorLog(`Tray-Initialisierung übersprungen: ${msg}`);
+    tray = null;
   }
-  tray = new Tray(createTrayStatusIcon(currentTrayStatus));
-  tray.on('double-click', () => showMainWindowAndFocus());
-  updateTrayAppearance('green', 'Bereit');
-  rebuildTrayMenu();
 }
 
 async function runBackgroundOptimize(fromTrayMenu = false) {
@@ -255,20 +398,22 @@ async function runBackgroundOptimize(fromTrayMenu = false) {
 
 function registerIpcHandlers() {
   ipcMain.handle('bt:get-environment', async () => {
-    const isAdmin = await checkIsAdmin();
-    const autostart = await getAutostartStatus();
-    autostartEnabledCache = Boolean(autostart.enabled);
+    const [isAdmin, autostart] = await Promise.all([
+      checkIsAdmin().catch(() => false),
+      getAutostartStatus().catch(() => ({ supported: false, enabled: false })),
+    ]);
+    autostartEnabledCache = Boolean(autostart && autostart.enabled);
     rebuildTrayMenu();
     return {
       isElectron: true,
       platform: process.platform,
       isWindows: process.platform === 'win32',
-      isAdmin,
+      isAdmin: Boolean(isAdmin),
       appVersion: pkg.version || '1.0.0',
       backupsPath: resolveBackupsRoot(),
       logsPath: resolveLogsRoot(),
       autostartEnabled: autostartEnabledCache,
-      autostartSupported: Boolean(autostart.supported),
+      autostartSupported: Boolean(autostart && autostart.supported),
     };
   });
 
@@ -294,10 +439,23 @@ function registerIpcHandlers() {
     rollbackSecurity(undefined, options)
   );
 
-  ipcMain.handle('bt:open-backups-folder', async () => {
-    const dir = resolveBackupsRoot();
-    const err = await shell.openPath(dir);
-    return { ok: !err, path: dir, error: err || null };
+  ipcMain.handle('bt:create-backup', async (_event, options) =>
+    createManualBackup(undefined, options || {})
+  );
+
+  ipcMain.handle('bt:list-backups', async () => listBackupRecords(undefined));
+
+  ipcMain.handle('bt:open-backups-folder', async (_event, subfolder) => {
+    const rootDir = resolveBackupsRoot();
+    let targetDir = rootDir;
+    if (typeof subfolder === 'string' && subfolder.trim().length > 0) {
+      const candidate = path.resolve(rootDir, path.basename(subfolder.trim()));
+      if (candidate.startsWith(`${rootDir}${path.sep}`) && fs.existsSync(candidate)) {
+        targetDir = candidate;
+      }
+    }
+    const err = await shell.openPath(targetDir);
+    return { ok: !err, path: targetDir, error: err || null };
   });
 
   ipcMain.handle('bt:open-latest-log', async () => {
@@ -330,8 +488,7 @@ function registerIpcHandlers() {
 }
 
 function createMainWindow(showImmediately = !FLAG_TRAY) {
-  const indexPath = path.join(__dirname, '../dist/index.html');
-  const expectedIndexUrl = pathToFileURL(indexPath).href;
+  let crashRecoveryAttempts = 0;
 
   const win = new BrowserWindow({
     width: 1280,
@@ -374,16 +531,36 @@ function createMainWindow(showImmediately = !FLAG_TRAY) {
   });
 
   win.webContents.on('will-navigate', (event, url) => {
-    const cleanTarget = url.split('#')[0];
-    if (cleanTarget !== expectedIndexUrl) {
-      event.preventDefault();
-      if (isSafeExternalHttpsUrl(url)) {
-        void shell.openExternal(url);
-      }
+    if (url.startsWith(`${APP_ORIGIN}/`)) {
+      return;
+    }
+    event.preventDefault();
+    if (isSafeExternalHttpsUrl(url)) {
+      void shell.openExternal(url);
     }
   });
 
-  void win.loadFile(indexPath);
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return;
+    const summary = `did-fail-load (${errorCode}): ${errorDescription} [${validatedURL}]`;
+    appendRendererErrorLog(summary);
+    const html = buildFallbackErrorHtml('Oberfläche konnte nicht geladen werden', summary);
+    void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  });
+
+  win.webContents.on('render-process-gone', (_event, details) => {
+    const summary = `render-process-gone: reason=${details.reason}, exitCode=${details.exitCode}`;
+    appendRendererErrorLog(summary);
+    if (crashRecoveryAttempts < 1 && !win.isDestroyed()) {
+      crashRecoveryAttempts += 1;
+      void win.loadURL(APP_INDEX_URL);
+    }
+  });
+
+  void win.loadURL(APP_INDEX_URL).catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendRendererErrorLog(`loadURL Fehler: ${msg}`);
+  });
 }
 
 // Fast-path headless CLI flags (--help and --uninstall-cleanup)
@@ -417,10 +594,11 @@ if (FLAG_HELP) {
       isQuitting = true;
     });
 
-    app.whenReady().then(async () => {
+    app.whenReady().then(() => {
+      registerAppProtocol();
       registerIpcHandlers();
-      await setupTray();
       createMainWindow(!FLAG_TRAY);
+      setupTray();
 
       if (FLAG_AUTO_OPTIMIZE) {
         void runBackgroundOptimize(false);

@@ -14,7 +14,7 @@ const ROOT_DIR =
 
 export default defineConfig(({command}) => {
   return {
-    base: command === 'serve' ? '/' : '/BT-Sanitizer-Pro/',
+    base: command === 'serve' ? '/' : './',
     plugins: [
       react(),
       tailwindcss(),

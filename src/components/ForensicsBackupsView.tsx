@@ -22,7 +22,7 @@ interface ForensicsBackupsViewProps {
   isElectronWindows: boolean;
   onCreateManualBackup: () => void;
   onExportAuditReport: (format: 'markdown' | 'json' | 'csv') => void;
-  onOpenBackupsFolder?: () => void;
+  onOpenBackupsFolder?: (subfolder?: string) => void;
 }
 
 export function ForensicsBackupsView({
@@ -138,7 +138,7 @@ export function ForensicsBackupsView({
             {isElectronWindows && onOpenBackupsFolder && (
               <button
                 type="button"
-                onClick={onOpenBackupsFolder}
+                onClick={() => onOpenBackupsFolder()}
                 className="px-3 py-1.5 text-xs font-medium bg-[#161E2E] hover:bg-[#1F2C45] border border-[#26334B] text-[#DCE4F2] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap"
               >
                 <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
@@ -222,6 +222,16 @@ export function ForensicsBackupsView({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  {isElectronWindows && onOpenBackupsFolder && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenBackupsFolder(bak.folderName)}
+                      className="px-2.5 py-1 text-[11px] bg-[#161E2E] hover:bg-[#1F2C45] border border-[#26334B] text-[#DCE4F2] rounded inline-flex items-center gap-1"
+                    >
+                      <FolderOpen className="w-3 h-3" aria-hidden="true" />
+                      Ordner
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>

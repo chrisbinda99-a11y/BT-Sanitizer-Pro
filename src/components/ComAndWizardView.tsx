@@ -4,6 +4,7 @@
 
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronRight,
   Play,
@@ -18,13 +19,21 @@ import {
 import { getProblemCodeInfo } from '../engine/problemCodes';
 import { BluetoothDevice, ComPortEntry } from '../engine/types';
 
+export interface TroubleshooterOutcome {
+  success: boolean;
+  message: string;
+  verifiedCode?: number | null;
+}
+
 interface ComAndWizardViewProps {
   comDbMask: number[];
   comPorts: ComPortEntry[];
   devices: BluetoothDevice[];
   dryRun: boolean;
   onFreeComPorts: (ports?: number[]) => void;
-  onExecuteTroubleshooter: (deviceId: string) => { success: boolean; message: string };
+  onExecuteTroubleshooter: (
+    deviceId: string
+  ) => TroubleshooterOutcome | Promise<TroubleshooterOutcome>;
 }
 
 export function ComAndWizardView({
@@ -48,9 +57,12 @@ export function ComAndWizardView({
   const [wizardDeviceId, setWizardDeviceId] = useState<string>(
     faultyDevices[0]?.id ?? ''
   );
+  const [wizardRunning, setWizardRunning] = useState(false);
   const [wizardOutcome, setWizardOutcome] = useState<{
     deviceName: string;
     oldCode: number;
+    verifiedCode?: number | null;
+    success: boolean;
     message: string;
     wasDryRun: boolean;
   } | null>(null);
@@ -67,18 +79,25 @@ export function ComAndWizardView({
     faultyDevices.find((d) => d.id === wizardDeviceId) ?? faultyDevices[0] ?? null;
   const wizardPlan = wizardDevice ? buildTroubleshooterPlan(wizardDevice) : null;
 
-  const handleRunWizardFix = () => {
-    if (!wizardDevice) return;
+  const handleRunWizardFix = async () => {
+    if (!wizardDevice || wizardRunning) return;
     const oldCode = wizardDevice.problemCode;
     const name = wizardDevice.friendlyName;
-    const res = onExecuteTroubleshooter(wizardDevice.id);
-    setWizardOutcome({
-      deviceName: name,
-      oldCode,
-      message: res.message,
-      wasDryRun: dryRun,
-    });
-    setWizardStep(3);
+    setWizardRunning(true);
+    try {
+      const res = await onExecuteTroubleshooter(wizardDevice.id);
+      setWizardOutcome({
+        deviceName: name,
+        oldCode,
+        verifiedCode: res.verifiedCode,
+        success: res.success,
+        message: res.message,
+        wasDryRun: dryRun,
+      });
+      setWizardStep(3);
+    } finally {
+      setWizardRunning(false);
+    }
   };
 
   return (
@@ -379,14 +398,17 @@ export function ComAndWizardView({
               </button>
               <button
                 type="button"
-                onClick={handleRunWizardFix}
-                className="px-4 py-2 text-xs font-semibold bg-[#2B7FFF] hover:bg-[#3A8BFF] text-white rounded-md flex items-center gap-1.5"
+                disabled={wizardRunning}
+                onClick={() => void handleRunWizardFix()}
+                className="px-4 py-2 text-xs font-semibold bg-[#2B7FFF] hover:bg-[#3A8BFF] disabled:opacity-50 text-white rounded-md flex items-center gap-1.5"
               >
                 <Play className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>
-                  {dryRun
-                    ? 'Playbook im Dry-Run simulieren'
-                    : 'Playbook ausführen & verifizieren'}
+                  {wizardRunning
+                    ? 'Führe Windows-Reparatur & Re-Scan aus...'
+                    : dryRun
+                      ? 'Playbook im Dry-Run simulieren'
+                      : 'Playbook ausführen & verifizieren'}
                 </span>
               </button>
             </div>
@@ -396,13 +418,29 @@ export function ComAndWizardView({
         {/* Step 3: Verification Result */}
         {wizardStep === 3 && wizardOutcome && (
           <div className="space-y-4">
-            <div className="bg-[#0E1E17] border border-[#1E4735] rounded-md p-4 space-y-2">
-              <div className="flex items-center gap-2 text-sm font-semibold text-[#4ADE80]">
-                <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+            <div
+              className={`border rounded-md p-4 space-y-2 ${
+                wizardOutcome.success
+                  ? 'bg-[#0E1E17] border-[#1E4735]'
+                  : 'bg-[#26161A] border-[#5A2935]'
+              }`}
+            >
+              <div
+                className={`flex items-center gap-2 text-sm font-semibold ${
+                  wizardOutcome.success ? 'text-[#4ADE80]' : 'text-[#F87171]'
+                }`}
+              >
+                {wizardOutcome.success ? (
+                  <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+                )}
                 <span>
                   {wizardOutcome.wasDryRun
-                    ? 'Dry-Run-Simulation erfolgreich abgeschlossen'
-                    : 'Reparatur ausgeführt & Zielzustand verifiziert'}
+                    ? 'Dry-Run-Simulation abgeschlossen'
+                    : wizardOutcome.success
+                      ? 'Reparatur real ausgeführt & Zielzustand verifiziert'
+                      : 'Reparatur ausgeführt — Problem besteht laut Windows noch'}
                 </span>
               </div>
               <p className="text-xs text-[#D5E9DF]">{wizardOutcome.message}</p>
@@ -410,7 +448,15 @@ export function ComAndWizardView({
                 Gerät: {wizardOutcome.deviceName} · Vorher: Code {wizardOutcome.oldCode} →{' '}
                 {wizardOutcome.wasDryRun
                   ? `Code ${wizardOutcome.oldCode} (Dry-Run unverändert)`
-                  : 'Code 0 (DN_STARTED) / Bereinigt'}
+                  : wizardOutcome.verifiedCode === 0
+                    ? 'Code 0 (DN_STARTED — verifiziert)'
+                    : wizardOutcome.verifiedCode === null
+                      ? 'Entfernt / Bereinigt (verifiziert)'
+                      : typeof wizardOutcome.verifiedCode === 'number'
+                        ? `Code ${wizardOutcome.verifiedCode} (weiterhin aktiv — Hardware/Treiber prüfen)`
+                        : wizardOutcome.success
+                          ? 'Code 0 (DN_STARTED) / Bereinigt'
+                          : 'Nicht behoben (Details im Konsolenprotokoll)'}
               </p>
             </div>
 

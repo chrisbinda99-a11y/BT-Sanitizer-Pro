@@ -294,11 +294,14 @@ export interface ElectronRepairAction {
     | 'delete_driver'
     | 'service_restart'
     | 'service_start'
+    | 'service_stop'
     | 'settle_pnp'
     | 'clear_com_ports'
     | 'harden_security'
     | 'disable_usb_selective_suspend'
-    | 'disable_hfp_sco';
+    | 'disable_hfp_sco'
+    | 'enable_hfp_sco'
+    | 'clean_ble_cache';
   instanceId?: string;
   publishedName?: string;
   serviceName?: string;
@@ -315,9 +318,13 @@ export interface ElectronRepairAction {
 export interface ElectronRepairResponse {
   success: boolean;
   dryRun: boolean;
-  backupFolder?: string;
+  backupFolder?: string | null;
   restorePointStatus?: string;
   executedCount?: number;
+  succeededCount?: number;
+  failedCount?: number;
+  failedActions?: string[];
+  sharedHostConflicts?: string[];
   logs: {
     timestamp: string;
     command: string;
@@ -375,7 +382,19 @@ export interface ElectronBridgeApi {
     disableHandsFreeConflict?: boolean;
   }) => Promise<ElectronAutoFixResponse>;
   rollbackSecurity: (options: { dryRun: boolean }) => Promise<ElectronRepairResponse>;
-  openBackupsFolder: () => Promise<{ ok: boolean; path?: string; error?: string | null }>;
+  createBackup?: (options?: {
+    reason?: string;
+    dryRun?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    folderName?: string;
+    restorePointStatus?: 'created' | 'skipped_disabled' | 'simulated';
+    logs: ConsoleLogEntry[];
+    backups?: BackupRecord[];
+    summary: string;
+  }>;
+  listBackups?: () => Promise<BackupRecord[]>;
+  openBackupsFolder: (subfolder?: string) => Promise<{ ok: boolean; path?: string; error?: string | null }>;
   openLatestLog?: () => Promise<{ ok: boolean; path?: string; error?: string | null }>;
   getAutostartStatus?: () => Promise<{ supported: boolean; enabled: boolean; taskName: string }>;
   setAutostart?: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean; message: string }>;

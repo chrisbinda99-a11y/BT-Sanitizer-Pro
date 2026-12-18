@@ -44,6 +44,7 @@ export interface RawWindowsScanPayload {
     displayName?: string;
     status?: string;
     startType?: string;
+    pid?: number | null;
   }[];
   events?: {
     timestamp?: string;
@@ -55,6 +56,15 @@ export interface RawWindowsScanPayload {
   driverPackages?: DriverPackage[];
   pairedMacs?: string[];
   scanErrors?: string[];
+  backups?: import('./types').BackupRecord[];
+  registryStats?: {
+    comDbExists?: boolean;
+    bthportExists?: boolean;
+    bthleCount?: number;
+    mmAudioRenderCount?: number;
+    policyExists?: boolean;
+  };
+  usbSelectiveSuspendOptimized?: boolean;
   systemRestoreEnabled?: boolean;
   handsFreeScoDisabled?: boolean;
   policy?: {
@@ -371,13 +381,18 @@ export function mapWindowsScanToSystemState(
       criticalForPairing: false,
       criticalForAudio: false,
     };
+    const normalizedState = normalizeServiceState(s.status);
+    const realPid =
+      typeof s.pid === 'number' && s.pid > 0
+        ? s.pid
+        : null;
     return {
       name: s.name,
       displayName: s.displayName || metaInfo.displayName,
       description: metaInfo.description,
-      state: normalizeServiceState(s.status),
+      state: normalizedState,
       startType: normalizeServiceStartType(s.startType),
-      pid: normalizeServiceState(s.status) === 'RUNNING' ? 1000 : null,
+      pid: normalizedState === 'RUNNING' ? realPid : null,
       criticalForPairing: metaInfo.criticalForPairing,
       criticalForAudio: metaInfo.criticalForAudio,
     };
@@ -419,9 +434,12 @@ export function mapWindowsScanToSystemState(
     allowPromptedProximalConnections: raw.policy
       ? raw.policy.allowPromptedProximalConnections !== 0
       : true,
-    usbSelectiveSuspendOptimized: devices.every(
-      (d) => d.deviceClass !== 'Bluetooth' || (d.problemCode !== 10 && d.problemCode !== 43)
-    ),
+    usbSelectiveSuspendOptimized:
+      typeof raw.usbSelectiveSuspendOptimized === 'boolean'
+        ? raw.usbSelectiveSuspendOptimized
+        : devices.every(
+            (d) => d.deviceClass !== 'Bluetooth' || (d.problemCode !== 10 && d.problemCode !== 43)
+          ),
     handsFreeScoDisabled: Boolean(raw.handsFreeScoDisabled),
   };
 
@@ -430,13 +448,14 @@ export function mapWindowsScanToSystemState(
   ).length;
   const orphanAudioCount = devices.filter((d) => d.isOrphanAudioEndpoint).length;
   const blockedComCount = comPorts.filter((c) => c.isOrphanedBlocked).length;
+  const regStats = raw.registryStats;
 
   const registryAudits: RegistryNodeAudit[] = [
     {
       id: 'reg-comdb',
       path: 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter',
       purpose: 'Globale 32-Byte-ComDB-Bitmaske für COM1–COM256',
-      accessStatus: 'readable',
+      accessStatus: regStats && regStats.comDbExists === false ? 'missing' : 'readable',
       totalEntries: comPorts.filter((c) => c.isReservedInComDb).length,
       orphanedEntries: blockedComCount,
       explanation: `${blockedComCount} verwaiste COM-Reservierung(en) ohne aktiven SERIALCOMM-Treiber erkannt.`,
@@ -446,10 +465,15 @@ export function mapWindowsScanToSystemState(
       id: 'reg-bthport-devices',
       path: 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices',
       purpose: 'Gekoppelte klassische BT-Geräte, Link-Keys & SDP-Profile',
-      accessStatus: meta.isAdmin ? 'readable' : 'protected_system',
-      totalEntries: devices.filter((d) => d.enumerator === 'BTHENUM').length,
+      accessStatus:
+        regStats && regStats.bthportExists === false
+          ? 'missing'
+          : meta.isAdmin
+            ? 'readable'
+            : 'protected_system',
+      totalEntries: Math.max(pairedMacs.length, devices.filter((d) => d.enumerator === 'BTHENUM').length),
       orphanedEntries: devices.filter((d) => d.enumerator === 'BTHENUM' && d.status === 'ghost').length,
-      explanation: 'Verwaltet klassische Bluetooth-Gerätezuordnungen und Pairing-Metadaten.',
+      explanation: `${pairedMacs.length} gekoppelte MAC-Adresse(n) aktiv in BTHPORT\\Parameters\\Devices geschützt.`,
       sampleKeys: devices.filter((d) => d.enumerator === 'BTHENUM').slice(0, 4).map((d) => d.friendlyName),
     },
     {
@@ -457,7 +481,10 @@ export function mapWindowsScanToSystemState(
       path: 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\BTHLE\\Parameters',
       purpose: 'Bluetooth Low Energy (BLE) GATT-Dienstdatenbank & Cache',
       accessStatus: 'readable',
-      totalEntries: devices.filter((d) => d.enumerator === 'BTHLE' || d.enumerator === 'BTHLEDevice').length,
+      totalEntries:
+        typeof regStats?.bthleCount === 'number'
+          ? Math.max(regStats.bthleCount, devices.filter((d) => d.enumerator === 'BTHLE' || d.enumerator === 'BTHLEDevice').length)
+          : devices.filter((d) => d.enumerator === 'BTHLE' || d.enumerator === 'BTHLEDevice').length,
       orphanedEntries: devices.filter(
         (d) => (d.enumerator === 'BTHLE' || d.enumerator === 'BTHLEDevice') && d.status === 'ghost'
       ).length,
@@ -472,7 +499,10 @@ export function mapWindowsScanToSystemState(
       path: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio',
       purpose: 'Windows-Audio-Endpunkte (A2DP Stereo & HFP Hands-Free)',
       accessStatus: 'readable',
-      totalEntries: devices.filter((d) => d.deviceClass === 'AudioEndpoint' || d.deviceClass === 'MEDIA').length,
+      totalEntries:
+        typeof regStats?.mmAudioRenderCount === 'number'
+          ? Math.max(regStats.mmAudioRenderCount, devices.filter((d) => d.deviceClass === 'AudioEndpoint' || d.deviceClass === 'MEDIA').length)
+          : devices.filter((d) => d.deviceClass === 'AudioEndpoint' || d.deviceClass === 'MEDIA').length,
       orphanedEntries: orphanAudioCount,
       explanation: `${orphanAudioCount} verwaiste Bluetooth-Audio-Endpunkt(e) im Status Not Present.`,
       sampleKeys: devices
@@ -494,7 +524,7 @@ export function mapWindowsScanToSystemState(
       id: 'reg-bt-policies',
       path: 'HKLM\\SYSTEM\\CurrentControlSet\\Policies\\Hardware\\Bluetooth',
       purpose: 'NIST SP 800-121 / Anti-KNOB Kryptografie- & Radio-Policies',
-      accessStatus: 'readable',
+      accessStatus: regStats && regStats.policyExists === false ? 'missing' : 'readable',
       totalEntries: 6,
       orphanedEntries: 0,
       explanation: securityPolicy.enableMinimumEncryptionKeySize
@@ -518,6 +548,8 @@ export function mapWindowsScanToSystemState(
     ? [...previousConsoleLogs, { ...meta.log, id: `win-live-scan-${Date.now()}` }]
     : previousConsoleLogs;
 
+  const diskBackups = Array.isArray(raw.backups) ? raw.backups : [];
+
   return {
     scenarioId: 'default_issues',
     scenarioLabel: 'Live-Windows-System (Echtdaten)',
@@ -532,7 +564,7 @@ export function mapWindowsScanToSystemState(
     services,
     driverPackages,
     eventLogs,
-    backups: [],
+    backups: diskBackups,
     consoleLogs: nextLogs,
     securityPolicy,
     lastVerificationDiff: previousDiff,

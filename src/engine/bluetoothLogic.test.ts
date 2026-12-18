@@ -924,5 +924,156 @@ test('Live-Fix 1-3: StopPending isolated svchost recovery, %LOCALAPPDATA%\\Saniz
   assert.ok(ps1.includes('hängt in geteiltem svchost'));
 });
 
+test('Real System Access: deterministic service stop, Get-WindowsDriver store merging, disk backup listing, and real PID/registry/backup mapping', async () => {
+  const fs = await import('node:fs');
+
+  // 1. Deterministic service stop script & dryRun execution
+  const psStop = repairEngine.buildDeterministicServiceStopScript('BTAGService', 10);
+  assert.ok(psStop.includes('Stop-Service -Name $svcName -Force'));
+  assert.ok(psStop.includes("WaitForStatus('Stopped', $timeout)"));
+  assert.ok(psStop.includes('$sharedSvcs.Count -eq 1'));
+  assert.equal(/\$pid\s*=/i.test(psStop), false);
+
+  const dryStop = await repairEngine.stopServiceDeterministic('BTAGService', { dryRun: true });
+  assert.equal(dryStop.ok, true);
+  assert.equal(dryStop.log.mode, 'DRY-RUN');
+  assert.ok(dryStop.log.command.includes('Stop-Service BTAGService'));
+
+  // 2. normalizeCimDriverPackages merges Get-WindowsDriver -Online store packages & flags outdated unused duplicates
+  const activeSet = new Set(['USB\\VID_0BDA&PID_C829\\00E04C000001']);
+  const cimDrivers = [
+    {
+      DeviceID: 'USB\\VID_0BDA&PID_C829\\00E04C000001',
+      InfName: 'oem68.inf',
+      DeviceClass: 'Bluetooth',
+      DriverProviderName: 'Realtek Semiconductor Corp.',
+      DriverVersion: '1.10.1060.3001',
+      DriverDate: '2026-01-10',
+      Signer: 'Microsoft Windows Hardware Compatibility Publisher',
+    },
+  ];
+  const storeDrivers = [
+    {
+      Driver: 'oem68.inf',
+      OriginalFileName: 'C:\\Windows\\System32\\DriverStore\\FileRepository\\rtkbt.inf\\rtkbt.inf',
+      ProviderName: 'Realtek Semiconductor Corp.',
+      ClassName: 'Bluetooth',
+      Version: '1.10.1060.3001',
+      Date: '2026-01-10',
+    },
+    {
+      Driver: 'oem42.inf',
+      OriginalFileName: 'C:\\Windows\\System32\\DriverStore\\FileRepository\\rtkbt_old.inf\\rtkbt.inf',
+      ProviderName: 'Realtek Semiconductor Corp.',
+      ClassName: 'Bluetooth',
+      Version: '1.9.1051.3000',
+      Date: '2024-06-15',
+    },
+  ];
+  const pkgs = repairEngine.normalizeCimDriverPackages(cimDrivers, activeSet, storeDrivers);
+  assert.equal(pkgs.length, 2);
+  const activePkg = pkgs.find((p: { publishedName: string }) => p.publishedName === 'oem68.inf');
+  const oldPkg = pkgs.find((p: { publishedName: string }) => p.publishedName === 'oem42.inf');
+  assert.equal(activePkg.inUse, true);
+  assert.equal(activePkg.isOutdatedDuplicate, false);
+  assert.equal(oldPkg.inUse, false);
+  assert.equal(oldPkg.isOutdatedDuplicate, true);
+  assert.ok(oldPkg.supersededBy.startsWith('oem68.inf'));
+
+  // 3. listBackupRecords reads real backup directories under %LOCALAPPDATA%\Sanizer\backups with UTF-16LE .reg & JSON snapshot
+  const tmpLocalAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'bt-san-bak-test-'));
+  const prevLocalAppData = process.env.LOCALAPPDATA;
+  try {
+    process.env.LOCALAPPDATA = tmpLocalAppData;
+    const snapDir = path.join(tmpLocalAppData, 'Sanizer', 'backups', '2026-12-18_12-00-00');
+    fs.mkdirSync(snapDir, { recursive: true });
+    const regContent = 'Windows Registry Editor Version 5.00\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\COM Name Arbiter]\r\n';
+    fs.writeFileSync(path.join(snapDir, 'COM_Name_Arbiter.reg'), Buffer.from('\uFEFF' + regContent, 'utf16le'));
+    fs.writeFileSync(
+      path.join(snapDir, 'pre_repair_snapshot.json'),
+      JSON.stringify({
+        exportedAt: '2026-12-18T12:00:00.000Z',
+        reason: 'Manueller Sicherheits-Snapshot',
+        restorePointStatus: 'created',
+        deviceCountBefore: 14,
+      }),
+      'utf8'
+    );
+    const records = repairEngine.listBackupRecords();
+    assert.equal(records.length, 1);
+    assert.equal(records[0].folderName, '2026-12-18_12-00-00');
+    assert.equal(records[0].reason, 'Manueller Sicherheits-Snapshot');
+    assert.equal(records[0].deviceCountBefore, 14);
+    assert.ok(records[0].regFileContent.includes('COM Name Arbiter'));
+    assert.ok(records[0].sizeKb >= 1);
+  } finally {
+    if (prevLocalAppData === undefined) {
+      delete process.env.LOCALAPPDATA;
+    } else {
+      process.env.LOCALAPPDATA = prevLocalAppData;
+    }
+    fs.rmSync(tmpLocalAppData, { recursive: true, force: true });
+  }
+
+  // 4. mapWindowsScanToSystemState uses real service PIDs (never fake 1000), real USB power status, real registry stats, and real disk backups
+  const liveMapped = mapWindowsScanToSystemState({
+    isAdmin: true,
+    timestamp: '12:05:00',
+    scanData: {
+      pnp: [
+        {
+          friendlyName: 'Realtek Bluetooth 5.3 Adapter',
+          instanceId: 'USB\\VID_0BDA&PID_C829\\00E04C000001',
+          deviceClass: 'Bluetooth',
+          status: 'OK',
+          present: true,
+          problemCode: 0,
+        },
+      ],
+      services: [
+        { name: 'bthserv', status: 'Running', startType: 'Manual', pid: 4824 },
+        { name: 'BTAGService', status: 'Running', startType: 'Manual', pid: null },
+        { name: 'BthAvctpSvc', status: 'Stopped', startType: 'Manual', pid: 0 },
+      ],
+      usbSelectiveSuspendOptimized: true,
+      registryStats: {
+        comDbExists: true,
+        bthportExists: true,
+        bthleCount: 0,
+        mmAudioRenderCount: 3,
+        policyExists: false,
+      },
+      backups: [
+        {
+          id: 'disk-bak-2026-12-18_12-00-00',
+          timestamp: '2026-12-18T12:00:00.000Z',
+          folderName: '2026-12-18_12-00-00',
+          reason: 'Echtes Disk-Backup',
+          restorePointStatus: 'created',
+          deviceCountBefore: 12,
+          regFileContent: 'Windows Registry Editor Version 5.00',
+          jsonSnapshotContent: '{}',
+          sizeKb: 18,
+        },
+      ],
+    },
+  });
+
+  const bthSvc = liveMapped.services.find((s) => s.name === 'bthserv');
+  const btagSvc = liveMapped.services.find((s) => s.name === 'BTAGService');
+  const avctpSvc = liveMapped.services.find((s) => s.name === 'BthAvctpSvc');
+  assert.equal(bthSvc?.pid, 4824, 'Must map real Win32_Service ProcessId');
+  assert.equal(btagSvc?.pid, null, 'Missing PID must stay null (never fake 1000)');
+  assert.equal(avctpSvc?.pid, null, 'Stopped service PID 0 must map to null');
+  assert.equal(liveMapped.securityPolicy.usbSelectiveSuspendOptimized, true);
+  assert.equal(liveMapped.backups.length, 1);
+  assert.equal(liveMapped.backups[0].reason, 'Echtes Disk-Backup');
+  const audioAudit = liveMapped.registryAudits.find((r) => r.id === 'reg-mmdevices');
+  assert.equal(audioAudit?.totalEntries, 3);
+  const policyAudit = liveMapped.registryAudits.find((r) => r.id === 'reg-bt-policies');
+  assert.equal(policyAudit?.accessStatus, 'missing');
+});
+
+
 
 

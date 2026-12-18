@@ -6,10 +6,13 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Lock,
+  Power,
+  RefreshCw,
   Search,
   ShieldAlert,
   Trash2,
   Unlock,
+  Zap,
 } from 'lucide-react';
 import {
   canCleanDevice,
@@ -27,6 +30,10 @@ interface DevicesManagerViewProps {
   onUnlockWhitelist: (deviceId: string) => void;
   onLockWhitelist: (deviceId: string) => void;
   onCleanSelected: (deviceIds: string[]) => void;
+  onDeviceAction?: (
+    device: BluetoothDevice,
+    action: 'restart' | 'enable' | 'usb_power' | 'remove'
+  ) => void;
   onRescan: () => void;
 }
 
@@ -45,6 +52,7 @@ export function DevicesManagerView({
   onUnlockWhitelist,
   onLockWhitelist,
   onCleanSelected,
+  onDeviceAction,
   onRescan,
 }: DevicesManagerViewProps) {
   const [filter, setFilter] = useState<DeviceFilter>('all');
@@ -415,6 +423,60 @@ export function DevicesManagerView({
                   {inspectedDevice.notes}
                 </p>
               </div>
+
+              {/* Direct System Repair Actions for Inspected Device */}
+              {onDeviceAction && (
+                <div className="pt-3 border-t border-[#1C2537] space-y-2">
+                  <div className="text-[11px] font-semibold text-[#8B9BB6]">
+                    Direkte System-Aktionen (pnputil / Registry)
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {inspectedDevice.isPresent && (
+                      <button
+                        type="button"
+                        onClick={() => onDeviceAction(inspectedDevice, 'restart')}
+                        className="px-2.5 py-1.5 text-[11px] font-medium bg-[#161E2E] hover:bg-[#1F2C45] border border-[#26334B] text-[#DCE4F2] rounded inline-flex items-center gap-1"
+                      >
+                        <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                        <span>Gerät neu starten</span>
+                      </button>
+                    )}
+                    {inspectedDevice.problemCode === 22 && (
+                      <button
+                        type="button"
+                        onClick={() => onDeviceAction(inspectedDevice, 'enable')}
+                        className="px-2.5 py-1.5 text-[11px] font-semibold bg-[#132B20] hover:bg-[#193B2C] border border-[#265640] text-[#86EFAC] rounded inline-flex items-center gap-1"
+                      >
+                        <Power className="w-3 h-3" aria-hidden="true" />
+                        <span>Aktivieren (Code 22)</span>
+                      </button>
+                    )}
+                    {(inspectedDevice.enumerator === 'USB' ||
+                      inspectedDevice.problemCode === 10 ||
+                      inspectedDevice.problemCode === 43) && (
+                      <button
+                        type="button"
+                        onClick={() => onDeviceAction(inspectedDevice, 'usb_power')}
+                        className="px-2.5 py-1.5 text-[11px] font-medium bg-[#162238] hover:bg-[#1F3152] border border-[#2A426D] text-[#93C5FD] rounded inline-flex items-center gap-1"
+                      >
+                        <Zap className="w-3 h-3" aria-hidden="true" />
+                        <span>USB-Energiesparen aus</span>
+                      </button>
+                    )}
+                    {inspectedDevice.status === 'ghost' &&
+                      canCleanDevice(inspectedDevice, unlockedWhitelistIds) && (
+                        <button
+                          type="button"
+                          onClick={() => onDeviceAction(inspectedDevice, 'remove')}
+                          className="px-2.5 py-1.5 text-[11px] font-semibold bg-[#2A1419] hover:bg-[#3A1C23] border border-[#5B2934] text-[#FCA5A5] rounded inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" aria-hidden="true" />
+                          <span>Ghost entfernen</span>
+                        </button>
+                      )}
+                  </div>
+                </div>
+              )}
             </>
           ) : (
             <p className="text-xs text-[#7C8CA8]">

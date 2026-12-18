@@ -46,19 +46,30 @@ test('electron/main.cjs, preload.cjs, and repairEngine.cjs enforce security-by-d
   assert.ok(mainCjs.includes("'bt:run-auto-fix'"));
   assert.ok(mainCjs.includes("'bt:rollback-security'"));
   assert.ok(mainCjs.includes("'bt:open-backups-folder'"));
+  assert.ok(mainCjs.includes("'bt:create-backup'"));
+  assert.ok(mainCjs.includes("'bt:list-backups'"));
   assert.ok(mainCjs.includes("'bt:open-latest-log'"));
   assert.ok(mainCjs.includes("'bt:get-autostart'"));
   assert.ok(mainCjs.includes("'bt:set-autostart'"));
   assert.ok(mainCjs.includes("'bt:uninstall-cleanup'"));
   assert.ok(mainCjs.includes('requestSingleInstanceLock'));
   assert.ok(mainCjs.includes('new Tray'));
+  assert.ok(mainCjs.includes('registerSchemesAsPrivileged'));
+  assert.ok(mainCjs.includes('protocol.handle'));
+  assert.ok(mainCjs.includes('did-fail-load'));
+  assert.ok(mainCjs.includes('render-process-gone'));
   assert.equal(mainCjs.includes('getRuntimeBaseDir'), false, 'electron/main.cjs must never divert backups/logs to <exe-dir>');
+
+  const mainTsx = readRootFile('src/main.tsx');
+  assert.ok(mainTsx.includes('ErrorBoundary'));
 
   const preloadCjs = readRootFile('electron/preload.cjs');
   assert.ok(preloadCjs.includes('contextBridge.exposeInMainWorld'));
   assert.ok(preloadCjs.includes('btSanitizerElectron'));
   assert.ok(preloadCjs.includes('btSanitizer'));
   assert.ok(preloadCjs.includes('runAutoFix'));
+  assert.ok(preloadCjs.includes('createBackup'));
+  assert.ok(preloadCjs.includes('listBackups'));
   assert.ok(preloadCjs.includes('setAutostart'));
   assert.ok(preloadCjs.includes('runUninstallCleanup'));
 
@@ -68,7 +79,11 @@ test('electron/main.cjs, preload.cjs, and repairEngine.cjs enforce security-by-d
   assert.equal(engineCjs.includes("'/force'"), false);
   assert.ok(engineCjs.includes('UTF8_PS_PREAMBLE'));
   assert.ok(engineCjs.includes('Win32_PnPSignedDriver'));
+  assert.ok(engineCjs.includes('Get-WindowsDriver'));
+  assert.ok(engineCjs.includes('Win32_Service'));
   assert.ok(engineCjs.includes('normalizeCimDriverPackages'));
+  assert.ok(engineCjs.includes('listBackupRecords'));
+  assert.ok(engineCjs.includes('createManualBackup'));
   assert.ok(engineCjs.includes('computePolicyDiff'));
   assert.ok(engineCjs.includes('evaluateSystemFindings'));
   assert.ok(engineCjs.includes('setAutostartTask'));
@@ -78,6 +93,11 @@ test('electron/main.cjs, preload.cjs, and repairEngine.cjs enforce security-by-d
   assert.ok(engineCjs.includes('sanitizeComPort'));
   assert.ok(engineCjs.includes('runAutoFixAll'));
   assert.ok(engineCjs.includes('disable_usb_selective_suspend'));
+  assert.ok(engineCjs.includes('service_stop'));
+  assert.ok(engineCjs.includes('clean_ble_cache'));
+  assert.ok(engineCjs.includes('enable_hfp_sco'));
+  assert.ok(engineCjs.includes("'/subtree'"));
+  assert.ok(engineCjs.includes('success: failedCount === 0'));
   assert.ok(engineCjs.includes('BT_AUDIO_SERVICE_ORDER'));
   assert.ok(engineCjs.includes('BthAvctpSvc'));
   assert.ok(engineCjs.includes('WaitForStatus'));
@@ -88,10 +108,15 @@ test('electron/main.cjs, preload.cjs, and repairEngine.cjs enforce security-by-d
   assert.ok(engineCjs.includes('runConvergencePasses'));
   assert.ok(engineCjs.includes('diagnoseRemainingIssues'));
 
+  const liveMapperTs = readRootFile('src/engine/windowsLiveMapper.ts');
+  assert.equal(liveMapperTs.includes('pid: state === \'RUNNING\' ? 1000'), false, 'windowsLiveMapper must never hardcode fake PID 1000');
+
   const appTsx = readRootFile('src/App.tsx');
   assert.ok(appTsx.includes('useState<boolean>(false)'), 'dryRun must default to false (Live-Modus)');
   assert.ok(appTsx.includes('BT-Sanitizer-AutoFix.ps1'));
   assert.ok(appTsx.includes('mapWindowsScanToSystemState'));
+  assert.ok(appTsx.includes('createInitialLiveLoadingState'));
+  assert.ok(appTsx.includes('handleSingleDeviceAction'));
 });
 
 test('all .ts, .tsx, and .cjs files begin with the unified 3-line MIT-SPDX header', () => {
@@ -115,7 +140,7 @@ test('package.json electron-builder config, THIRD_PARTY_LICENSES.md, and complia
   assert.equal(pkg.main, 'electron/main.cjs');
   assert.equal(pkg.author, 'Tiktakticus');
   assert.equal(pkg.license, 'MIT');
-  assert.equal(pkg.scripts['build:exe'], 'npm run build -- --base=./ && electron-builder --win portable --x64');
+  assert.equal(pkg.scripts['build:exe'], 'npm run build && electron-builder --win portable --x64');
   assert.ok(pkg.devDependencies.electron);
   assert.ok(pkg.devDependencies['electron-builder']);
   assert.equal(pkg.build.appId, `io.github.chrisbinda99-a11y.${pkg.name}`);
@@ -206,7 +231,7 @@ test('1_KLICK_EXE_BAUEN.bat, packaging/build_exe.ps1, vite.config.ts, .gitignore
   assert.ok(ps1.includes('explorer.exe'));
 
   const viteCfg = readRootFile('vite.config.ts');
-  assert.ok(viteCfg.includes("'/BT-Sanitizer-Pro/'"));
+  assert.ok(viteCfg.includes("base: command === 'serve' ? '/' : './'"));
   assert.equal(viteCfg.includes('__dirname'), false);
   assert.ok(viteCfg.includes('import.meta.dirname'));
 
